@@ -1,0 +1,14 @@
+[package]
+title = "CERN ChatUSD Agent"
+version = "0.1.0"
+category = "Project"
+description = "Registers a hybrid agent with bounded deterministic USD operators."
+authors = ["João Mota"]
+readme = "README.md"
+
+[dependencies]
+"omni.ai.langchain.agent.usd_code" = {}
+"omni.cern.ops" = {}
+
+[[python.module]]
+name = "omni.cern.chatusdmodel"

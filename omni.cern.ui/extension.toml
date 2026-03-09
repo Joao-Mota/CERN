@@ -1,0 +1,16 @@
+[package]
+title = "CERN UI"
+version = "0.1.0"
+category = "Project"
+description = "UI for catalog search + selection."
+authors = ["João Mota"]
+readme = "README.md"
+
+[dependencies]
+"omni.ui" = {}
+"omni.usd" = {}
+"omni.kit.menu.utils" = {}
+"omni.cern.ops" = {}
+
+[[python.module]]
+name = "omni.cern.ui"

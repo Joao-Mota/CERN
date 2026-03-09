@@ -1,0 +1,11 @@
+*
+!.gitignore
+
+!omni.cern.ui/
+!omni.cern.ui/**
+
+!omni.cern.ops/
+!omni.cern.ops/**
+
+!omni.cern.chatusdmodel/
+!omni.cern.chatusdmodel/**

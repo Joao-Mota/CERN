@@ -1,0 +1,13 @@
+[package]
+title = "CERN Operations"
+version = "0.1.1"
+category = "Project"
+description = "Deterministic ops core: scene catalog + reversible operators (later)."
+authors = ["João Mota"]
+readme = "README.md"
+
+[dependencies]
+"omni.usd" = {}
+
+[[python.module]]
+name = "omni.cern.ops"
