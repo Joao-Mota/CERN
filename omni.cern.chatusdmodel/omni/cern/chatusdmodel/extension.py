@@ -12,8 +12,6 @@ class Extension(omni.ext.IExt):
             hidden=False,
         )
 
-        print("[omni.cern.chatusdmodel] on_startup")
-
     def on_shutdown(self):
         try:
             get_node_factory().unregister(CERNNetworkNode)

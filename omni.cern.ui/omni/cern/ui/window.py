@@ -1,5 +1,9 @@
 import omni.ui as ui
 import omni.usd
+import omni.kit.app
+from pathlib import Path
+
+_ICONS_DIR = str(Path(__file__).parent / "icons")
 
 from omni.cern.ops import api as ops_api
 from omni.cern.ops import state as ops_state
@@ -17,8 +21,10 @@ class CatalogWindow:
         self._window = ui.Window(title, width=520, height=760, dockPreference=ui.DockPreference.LEFT)
         with self._window.frame:
             with ui.VStack(spacing=8, height=0):
-                self._status_label = ui.Label("", height=18)
-                self._counts_label = ui.Label("", height=18)
+                with ui.HStack(spacing=6, height=18):
+                    self._status_dot = ui.Label("", width=14, height=18)
+                    self._status_label = ui.Label("", height=18)
+                self._counts_label = ui.Label("", height=18, style={"color": 0xFF888888})
 
                 ui.Separator()
                 self._build_controls()
@@ -50,68 +56,53 @@ class CatalogWindow:
         self._window = None
 
     def _build_controls(self):
-        # Agent mode
-        with ui.HStack(spacing=6, height=24):
-            ui.Label("Agent:", width=50)
+        # Search row: mode + query + search button + "..." catalog menu
+        with ui.HStack(spacing=6, height=28):
+            self._mode_combo = ui.ComboBox(0, "Design ID", "Instance ID", "Occurrence ID", width=110)
+            self._query_field = ui.StringField()
+            self._query_field.model.set_value("")
+            ui.Button("Search", width=60, clicked_fn=self._on_search)
+            ui.Button("...", width=28, clicked_fn=self._on_catalog_menu, tooltip="Catalog options")
 
+        # Result actions
+        with ui.HStack(spacing=6, height=28):
+            ui.Button("Select All", clicked_fn=self._on_select_all)
+            ui.Button("Clear", width=60, clicked_fn=self._on_clear_selection)
+            ui.Button("Ghost Others", clicked_fn=self._on_ghost_results)
+            ui.Button("Show Only", clicked_fn=self._on_show_only_results)
+
+        # Agent mode — small, tucked away
+        with ui.HStack(spacing=6, height=22):
+            ui.Label("Agent:", width=40, style={"color": 0xFF888888})
             initial_idx = 1 if ops_state.get_assistant_mode() else 0
-            self._agent_mode_combo = ui.ComboBox(initial_idx, "Bounded", "Assistant", width=140)
-
+            self._agent_mode_combo = ui.ComboBox(initial_idx, "Bounded", "Assistant", width=120)
             model = self._agent_mode_combo.model
             idx_model = model.get_item_value_model(None, 0)
             idx_model.add_value_changed_fn(self._on_agent_mode_changed)
 
-        # Search mode + query
-        with ui.HStack(spacing=6, height=24):
-            ui.Label("Mode:", width=50)
-            self._mode_combo = ui.ComboBox(0, "design_id", "instance_id", "occurrence_id", width=140)
-            self._query_field = ui.StringField(width=220)
-            self._query_field.model.set_value("")
-
-        # Search controls
-        with ui.HStack(spacing=6, height=28):
-            ui.Button("Rebuild Catalog", clicked_fn=self._on_rebuild)
-            ui.Button("Reload Catalog", clicked_fn=self._on_reload)
-            ui.Button("Search", clicked_fn=self._on_search)
-            ui.Button("Select All", clicked_fn=self._on_select_all)
-            ui.Button("Clear Selection", clicked_fn=self._on_clear_selection)
-
-        # Result actions
-        with ui.HStack(spacing=6, height=28):
-            ui.Button("Ghost Others", clicked_fn=self._on_ghost_results)
-            ui.Button("Show Only", clicked_fn=self._on_show_only_results)
-            ui.Button("Save Current", clicked_fn=self._on_save_current_workset)
-
     def _build_active_view_block(self):
-        self._active_mode_label = ui.Label("View: None", height=18)
-        self._active_counts_label = ui.Label("Focus: 0 | Affected: 0", height=18)
-        self._active_source_label = ui.Label("Source: -", height=18)
+        self._active_mode_label = ui.Label("No active view", height=18)
+        self._active_counts_label = ui.Label("", height=18, visible=False, style={"color": 0xFF888888})
+        self._active_source_label = ui.Label("", height=18, visible=False, style={"color": 0xFF888888})
 
         with ui.HStack(spacing=6, height=28):
-            self._undo_btn = ui.Button("Undo", clicked_fn=self._on_undo)
-            self._redo_btn = ui.Button("Redo", clicked_fn=self._on_redo)
+            self._undo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/undo.svg", image_width=20, image_height=20, clicked_fn=self._on_undo, tooltip="Undo last view change")
+            self._redo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/redo.svg", image_width=20, image_height=20, clicked_fn=self._on_redo, tooltip="Redo last view change")
             self._reset_view_btn = ui.Button("Reset View", clicked_fn=self._on_reset_view)
 
     def _build_workset_block(self):
-        ui.Label("Worksets", height=18)
+        ui.Label("WORKSETS", height=18, style={"color": 0xFF999999, "font_size": 11})
 
         with ui.HStack(spacing=6, height=24):
             ui.Label("Name:", width=50)
             self._workset_name_field = ui.StringField(width=250)
             self._workset_name_field.model.set_value("")
 
-        with ui.HStack(spacing=6, height=24):
-            ui.Label("Desc:", width=50)
-            self._workset_desc_field = ui.StringField(width=250)
-            self._workset_desc_field.model.set_value("")
-
         with ui.HStack(spacing=6, height=28):
             ui.Button("Refresh", clicked_fn=self._refresh_worksets)
             ui.Button("Save Current", clicked_fn=self._on_save_current_workset)
-            ui.Button("Load", clicked_fn=self._on_load_selected_workset)
             ui.Button("Delete", clicked_fn=self._on_delete_selected_workset)
 
-        self._worksets_label = ui.Label("Saved: 0", height=18)
         self._worksets_stack = ui.VStack(spacing=4, height=140)
 
     # -------------------------
@@ -137,10 +128,10 @@ class CatalogWindow:
             self._refresh_undo_redo_ui()
 
         elif event_name == getattr(ops_state, "WORKSETS_CHANGED", "worksets_changed"):
-            self._refresh_worksets_ui_from_state()
+            self._defer_refresh_worksets()
 
         elif event_name == getattr(ops_state, "WORKSET_CHANGED", "workset_changed"):
-            self._refresh_worksets_ui_from_state()
+            self._defer_refresh_worksets()
 
     def _is_event(self, event, name: str) -> bool:
         t = getattr(event, "type", None)
@@ -158,15 +149,34 @@ class CatalogWindow:
             return False
 
     def _on_stage_event(self, event):
-        if self._is_event(event, "CLOSED"):
+        if self._is_event(event, "OPENED"):
+            self._status_dot.text = "*"
+            self._status_label.text = "Building catalog..."
+            self._counts_label.text = ""
+            import asyncio
+            async def _auto_build():
+                await omni.kit.app.get_app().next_update_async()
+                try:
+                    st = ops_api.get_catalog_status()
+                    if not st.get("loaded"):
+                        ops_api.rebuild_catalog_for_stage()
+                    ops_api.refresh_catalog_state(emit_event=True)
+                    self._refresh_worksets()
+                    self._refresh_status()
+                except Exception as e:
+                    self._status_dot.text = "!"
+                    self._status_label.text = f"Catalog build failed: {e}"
+            asyncio.ensure_future(_auto_build())
+
+        elif self._is_event(event, "CLOSED"):
             self._catalog = None
             self._set_results([])
-            self._status_label.text = "No stage loaded."
-            self._counts_label.text = "items=? | design_ids=? | instance_ids=? | occurrence_ids=?"
-            self._active_mode_label.text = "View: None"
-            self._active_counts_label.text = "Focus: 0 | Affected: 0"
-            self._active_source_label.text = "Source: -"
-            self._worksets_label.text = "Saved: 0"
+            self._status_dot.text = "o"
+            self._status_label.text = "No stage loaded"
+            self._counts_label.text = ""
+            self._active_mode_label.text = "No active view"
+            self._active_counts_label.text = ""
+            self._active_source_label.text = ""
             self._worksets_stack.clear()
 
     # -------------------------
@@ -215,6 +225,13 @@ class CatalogWindow:
             self._refresh_worksets()
         except Exception as e:
             self._set_info_status(f"Catalog reload failed: {e}")
+
+    def _on_catalog_menu(self):
+        self._catalog_menu = ui.Menu("Catalog")
+        with self._catalog_menu:
+            ui.MenuItem("Rebuild Catalog", triggered_fn=self._on_rebuild)
+            ui.MenuItem("Reload Catalog", triggered_fn=self._on_reload)
+        self._catalog_menu.show()
 
     def _on_search(self):
         self._catalog = ops_api.load_catalog_for_stage()
@@ -331,16 +348,10 @@ class CatalogWindow:
 
     def _on_save_current_workset(self):
         name = ""
-        desc = ""
         try:
             name = self._workset_name_field.model.get_value_as_string().strip()
         except Exception:
             pass
-        try:
-            desc = self._workset_desc_field.model.get_value_as_string().strip()
-        except Exception:
-            pass
-
         if not name:
             query = self._get_query_text()
             if query:
@@ -348,7 +359,7 @@ class CatalogWindow:
             else:
                 name = "Saved Workset"
 
-        result = ops_api.save_workset(name=name, description=desc, source_query=self._get_query_text() or None)
+        result = ops_api.save_workset(name=name, description="", source_query=self._get_query_text() or None)
         if not result.get("ok"):
             self._set_info_status(f"Save Current failed: {result.get('error', 'unknown_error')}")
             return
@@ -392,30 +403,42 @@ class CatalogWindow:
 
     def _refresh_status(self):
         st = ops_api.get_catalog_status()
-        reason = st.get("reason")
-        path = st.get("path", "")
-        self._status_label.text = f"Catalog status: {reason} | path={path}"
+        reason = st.get("reason", "")
+        loaded = st.get("loaded", False)
+
+        if reason == "no_stage":
+            self._status_dot.text = "o"
+            self._status_label.text = "No stage loaded"
+            self._counts_label.text = ""
+        elif loaded:
+            self._status_dot.text = "*"
+            self._status_label.text = "Catalog ready"
+        else:
+            self._status_dot.text = "!"
+            friendly = {"missing": "Catalog not built yet", "error": "Catalog error"}.get(reason, reason)
+            self._status_label.text = friendly
 
         self._catalog = ops_api.load_catalog_for_stage()
         if self._catalog:
             idx = self._catalog.get("index", {})
             items = self._catalog.get("items", [])
-            self._counts_label.text = (
-                f"items={len(items)} | design_ids={len(idx.get('by_design_id', {}))} | "
-                f"instance_ids={len(idx.get('by_instance_id', {}))} | "
-                f"occurrence_ids={len(idx.get('by_occurrence_id', {}))}"
-            )
+            n_design = len(idx.get("by_design_id", {}))
+            n_inst = len(idx.get("by_instance_id", {}))
+            n_occ = len(idx.get("by_occurrence_id", {}))
+            self._counts_label.text = f"{len(items)} items  |  {n_design} design IDs  |  {n_inst} instance IDs  |  {n_occ} occurrence IDs"
         else:
-            self._counts_label.text = "items=? | design_ids=? | instance_ids=? | occurrence_ids=?"
+            self._counts_label.text = ""
 
     def _refresh_active_view_ui(self):
         st = ops_state.get_state()
         av = getattr(st, "active_view", None)
 
         if not av or av.mode == "none":
-            self._active_mode_label.text = "View: None"
-            self._active_counts_label.text = "Focus: 0 | Affected: 0"
-            self._active_source_label.text = "Source: -"
+            self._active_mode_label.text = "No active view"
+            self._active_counts_label.visible = False
+            self._active_counts_label.text = ""
+            self._active_source_label.visible = False
+            self._active_source_label.text = ""
             return
 
         pretty_mode = {
@@ -427,9 +450,15 @@ class CatalogWindow:
         affected_count = len(av.affected_paths or [])
         source = av.source_query or "-"
 
-        self._active_mode_label.text = f"View: {pretty_mode}"
-        self._active_counts_label.text = f"Focus: {focus_count} | Affected: {affected_count}"
-        self._active_source_label.text = f"Source: {source}"
+        self._active_mode_label.text = f"View: {pretty_mode}  |  {focus_count} focus  |  {affected_count} affected"
+        if source != "-":
+            self._active_counts_label.visible = True
+            self._active_counts_label.text = f"Query: {source}"
+        else:
+            self._active_counts_label.visible = False
+            self._active_counts_label.text = ""
+        self._active_source_label.visible = False
+        self._active_source_label.text = ""
 
     def _refresh_undo_redo_ui(self):
         st = ops_state.get_state()
@@ -452,25 +481,24 @@ class CatalogWindow:
         if active_ws and active_ws.get("id"):
             self._selected_workset_id = active_ws.get("id")
 
-        self._worksets_label.text = f"Saved: {len(self._worksets)}"
-
         self._worksets_stack.clear()
         with self._worksets_stack:
             if not self._worksets:
-                ui.Label("No saved worksets.", height=18)
+                ui.Label(f"No saved worksets.", height=18, style={"color": 0xFF888888})
             else:
                 for ws in self._worksets:
                     ws_id = ws.get("id", "")
                     ws_name = ws.get("name", "Unnamed")
                     ws_mode = ws.get("mode", "none")
                     focus_count = len(ws.get("focus_paths", []) or [])
+                    mode_label = {"hide_except": "Show Only", "ghost_except": "Ghost/Focus"}.get(ws_mode, ws_mode)
 
                     selected = ws_id == self._selected_workset_id
-                    prefix = "• " if selected else ""
+                    prefix = "> " if selected else "  "
 
                     with ui.HStack(spacing=4, height=44):
                         ui.Button(
-                            f"{prefix}{ws_name}\n{ws_mode} | focus={focus_count}",
+                            f"{prefix}{ws_name}\n{mode_label} | {focus_count} item(s)",
                             clicked_fn=lambda w=ws: self._select_workset_row(w),
                         )
 
@@ -496,17 +524,29 @@ class CatalogWindow:
         sel = ctx.get_selection()
         sel.set_selected_prim_paths(paths, True)
 
+    def _defer_refresh_worksets(self):
+        """Schedule a workset UI refresh for the next frame, safe to call from event callbacks."""
+        import asyncio
+        async def _deferred():
+            await omni.kit.app.get_app().next_update_async()
+            self._refresh_worksets_ui_from_state()
+        asyncio.ensure_future(_deferred())
+
     def _select_workset_row(self, workset: dict):
+
         self._selected_workset_id = workset.get("id")
         try:
             self._workset_name_field.model.set_value(workset.get("name", ""))
         except Exception:
             pass
-        try:
-            self._workset_desc_field.model.set_value(workset.get("description", ""))
-        except Exception:
-            pass
-        self._refresh_worksets_ui_from_state()
+        # Load the workset into the scene.
+        workset_id = workset.get("id")
+        if workset_id:
+            try:
+                ops_api.load_workset(workset_id)
+            except Exception as e:
+                print(f"[CERNWindow] workset load error: {e}")
+        self._defer_refresh_worksets()
 
     def set_visible(self, v: bool):
         self._window.visible = bool(v)

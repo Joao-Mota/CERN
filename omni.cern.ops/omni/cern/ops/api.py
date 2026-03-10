@@ -519,12 +519,15 @@ class CernOpsAPI:
                         "Use when the user wants to focus on results but keep contextual workflow, for example "
                         "'focus on these', 'keep these visible and reduce the rest', 'ghost others', "
                         "'preserve context', or similar phrasing. "
-                        "Prefer this over hide_except when the user does not explicitly ask to isolate or show only."
+                        "Prefer this over hide_except when the user does not explicitly ask to isolate or show only. "
+                        "REQUIRED: keep_paths must be resolved USD prim path strings like '/Root/World/MyPrim'. "
+                        "If you only have a design_id/instance_id/occurrence_id, call cern.resolve.design_id first "
+                        "to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "keep_paths": {"type": "array", "items": {"type": "string"}},
+                            "keep_paths": {"type": "array", "items": {"type": "string"}, "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs."},
                             "ghost_opacity": {"type": "number", "default": 0.08},
                             "root_path": {"type": "string", "default": "/Root/World"},
                             "source_query": {"type": "string"},
@@ -542,12 +545,15 @@ class CernOpsAPI:
                         "Use when the user explicitly wants isolation or stronger context removal, such as "
                         "'show only', 'isolate', 'hide everything else', 'only keep these visible', "
                         "or 'show just these'. "
-                        "This is a stronger action than ghost_except."
+                        "This is a stronger action than ghost_except. "
+                        "REQUIRED: keep_paths must be resolved USD prim path strings like '/Root/World/MyPrim'. "
+                        "If you only have a design_id/instance_id/occurrence_id, call cern.resolve.design_id first "
+                        "to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "keep_paths": {"type": "array", "items": {"type": "string"}},
+                            "keep_paths": {"type": "array", "items": {"type": "string"}, "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs."},
                             "root_path": {"type": "string", "default": "/Root/World"},
                             "source_query": {"type": "string"},
                         },

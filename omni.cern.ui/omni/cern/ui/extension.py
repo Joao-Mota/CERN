@@ -17,8 +17,6 @@ class OmniCernUiExtension(omni.ext.IExt, MenuHelperExtensionFull):
         self.menu_startup(self._create_window, self.WINDOW_NAME, self.WINDOW_NAME, self.MENU_PATH)
         asyncio.ensure_future(self._show_next_frame())
 
-        print("[omni.cern.ui] started")
-
     async def _show_next_frame(self):
         await omni.kit.app.get_app().next_update_async()
         ui.Workspace.show_window(self.WINDOW_NAME, True)
@@ -34,8 +32,6 @@ class OmniCernUiExtension(omni.ext.IExt, MenuHelperExtensionFull):
             except Exception:
                 pass
             self._ui = None
-
-        print("[omni.cern.ui] shutdown")
 
     def _create_window(self):
         if self._ui is None:
