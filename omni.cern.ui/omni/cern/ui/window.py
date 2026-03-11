@@ -20,17 +20,21 @@ class CatalogWindow:
 
         self._window = ui.Window(title, width=520, height=760, dockPreference=ui.DockPreference.LEFT)
         with self._window.frame:
+            self._window.frame.set_style({"Window": {"padding": 6}})
             with ui.VStack(spacing=8, height=0):
                 with ui.HStack(spacing=6, height=18):
                     self._status_dot = ui.Label("", width=14, height=18)
-                    self._status_label = ui.Label("", height=18)
-                self._counts_label = ui.Label("", height=18, style={"color": 0xFF888888})
+                    self._status_label = ui.Label("", height=18, width=ui.Fraction(1))
+                    self._counts_label = ui.Label("", height=18, width=ui.Fraction(2), style={"color": 0xFF888888})
 
                 ui.Separator()
+                ui.Spacer(height=2)
                 self._build_active_view_block()
+                ui.Spacer(height=2)
 
                 ui.Separator()
                 self._build_workset_block()
+                ui.Spacer(height=2)
 
                 ui.Separator()
                 self._build_controls()
@@ -46,7 +50,7 @@ class CatalogWindow:
                     vertical_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
                 )
                 with self._results_scroll:
-                    self._results_stack = ui.VStack(spacing=2)
+                    self._results_stack = ui.VStack(spacing=2, width=ui.Fraction(1))
 
         ops_state.subscribe(self._on_ops_event)
 
@@ -65,7 +69,8 @@ class CatalogWindow:
         self._window = None
 
     def _build_controls(self):
-        ui.Label("SEARCH", height=18, style={"color": 0xFF999999, "font_size": 11})
+        ui.Label("SEARCH", height=18, alignment=ui.Alignment.CENTER, style={"color": 0xFF999999, "font_size": 13})
+
         # Search row
         with ui.HStack(spacing=6, height=28):
             self._query_field = ui.StringField()
@@ -83,12 +88,10 @@ class CatalogWindow:
 
     def _build_active_view_block(self):
 
-
         with ui.HStack(spacing=6, height=28):
             self._undo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/undo.svg", image_width=20, image_height=20, clicked_fn=self._on_undo, tooltip="Undo last view change")
             self._redo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/redo.svg", image_width=20, image_height=20, clicked_fn=self._on_redo, tooltip="Redo last view change")
-            self._reset_view_btn = ui.Button("Reset View", clicked_fn=self._on_reset_view)
-            ui.Spacer()
+            self._reset_view_btn = ui.Button("Reset View", width=100, clicked_fn=self._on_reset_view)
             ui.Label("Fly-to:", width=40, style={"color": 0xFF888888})
             self._cam_anim_enabled = ops_api.get_camera_anim_enabled()
             self._cam_anim_btn = ui.Button(
@@ -106,19 +109,14 @@ class CatalogWindow:
             )
 
     def _build_workset_block(self):
-        ui.Label("WORKSETS", height=18, style={"color": 0xFF999999, "font_size": 11})
-
-        with ui.HStack(spacing=6, height=24):
-            ui.Label("Name:", width=50)
-            self._workset_name_field = ui.StringField(width=250)
-            self._workset_name_field.model.set_value("")
+        ui.Label("WORKSETS", height=18, alignment=ui.Alignment.CENTER, style={"color": 0xFF999999, "font_size": 13})
 
         with ui.HStack(spacing=6, height=28):
-            ui.Button("Refresh", clicked_fn=self._refresh_worksets)
-            ui.Button("Save Current", clicked_fn=self._on_save_current_workset)
-            ui.Button("Delete", clicked_fn=self._on_delete_selected_workset)
+            self._workset_name_field = ui.StringField()
+            self._workset_name_field.model.set_value("")
+            ui.Button("Save", width=50, clicked_fn=self._on_save_current_workset)
 
-        self._worksets_stack = ui.VStack(spacing=4, height=140)
+        self._worksets_stack = ui.VStack(spacing=4, height=0)
 
     # -------------------------
     # Events
@@ -134,6 +132,7 @@ class CatalogWindow:
 
         elif event_name == getattr(ops_state, "UNDO_REDO_CHANGED", "undo_redo_changed"):
             self._refresh_undo_redo_ui()
+            self._defer_refresh_worksets()
 
         elif event_name == getattr(ops_state, "WORKSETS_CHANGED", "worksets_changed"):
             self._defer_refresh_worksets()
@@ -373,15 +372,16 @@ class CatalogWindow:
         if not self._selected_workset_id:
             self._set_info_status("No workset selected.")
             return
+        self._on_delete_workset(self._selected_workset_id)
 
-        result = ops_api.delete_workset(self._selected_workset_id)
+    def _on_delete_workset(self, workset_id: str):
+        result = ops_api.delete_workset(workset_id)
         if not result.get("ok"):
             self._set_info_status(f"Delete failed: {result.get('error', 'unknown_error')}")
             return
-
-        deleted_id = self._selected_workset_id
-        self._selected_workset_id = None
-        self._set_info_status(f"Deleted workset: {deleted_id}")
+        if self._selected_workset_id == workset_id:
+            self._selected_workset_id = None
+        self._set_info_status(f"Deleted workset.")
         self._refresh_worksets()
 
     # -------------------------
@@ -412,7 +412,7 @@ class CatalogWindow:
             n_design = len(idx.get("by_design_id", {}))
             n_inst = len(idx.get("by_instance_id", {}))
             n_occ = len(idx.get("by_occurrence_id", {}))
-            self._counts_label.text = f"{len(items)} items  |  {n_design} design IDs  |  {n_inst} instance IDs  |  {n_occ} occurrence IDs"
+            self._counts_label.text = f"{len(items)} items  ·  {n_design} design  ·  {n_inst} instance  ·  {n_occ} occurrence"
         else:
             self._counts_label.text = ""
 
@@ -437,28 +437,34 @@ class CatalogWindow:
         st = ops_state.get_state()
         self._worksets = list(getattr(st, "worksets", []) or [])
         active_ws = getattr(st, "active_workset", None)
-        if active_ws and active_ws.get("id"):
-            self._selected_workset_id = active_ws.get("id")
+        active_id = active_ws.get("id") if active_ws else None
+        self._selected_workset_id = active_id
 
         self._worksets_stack.clear()
         with self._worksets_stack:
             if not self._worksets:
-                ui.Label(f"No saved worksets.", height=18, style={"color": 0xFF888888})
+                ui.Label("No saved worksets.", height=18, style={"color": 0xFF888888})
             else:
                 for ws in self._worksets:
                     ws_id = ws.get("id", "")
                     ws_name = ws.get("name", "Unnamed")
-                    ws_mode = ws.get("mode", "none")
-                    focus_count = len(ws.get("focus_paths", []) or [])
-                    mode_label = {"hide_except": "Show Only", "ghost_except": "Ghost/Focus"}.get(ws_mode, ws_mode)
+                    is_active = ws_id == active_id
 
-                    selected = ws_id == self._selected_workset_id
-                    prefix = "> " if selected else "  "
-
-                    with ui.HStack(spacing=4, height=44):
+                    with ui.HStack(spacing=4, height=28):
                         ui.Button(
-                            f"{prefix}{ws_name}\n{mode_label} | {focus_count} item(s)",
+                            ws_name,
+                            enabled=not is_active,
+                            style={"color": 0xFF888888} if is_active else {},
                             clicked_fn=lambda w=ws: self._select_workset_row(w),
+                        )
+                        ui.Button(
+                            "",
+                            width=28,
+                            image_url=f"{_ICONS_DIR}/trash.svg",
+                            image_width=16,
+                            image_height=16,
+                            tooltip="Delete workset",
+                            clicked_fn=lambda wid=ws_id: self._on_delete_workset(wid),
                         )
 
     def _set_results(self, results, total=None):

@@ -62,6 +62,33 @@ def _get_session_layer(stage):
     return stage.GetSessionLayer() if stage else None
 
 
+def _clear_all_session_visibility(stage) -> None:
+    """
+    Directly removes every authored visibility opinion from the session layer
+    so the viewport eye icon is never blocked by a leftover session opinion.
+    """
+    session_layer = _get_session_layer(stage)
+    if session_layer is None:
+        return
+    paths_to_clear = []
+    for spec in session_layer.rootPrims:
+        _collect_specs_with_visibility(spec, paths_to_clear)
+    with Usd.EditContext(stage, session_layer):
+        for p in paths_to_clear:
+            prim = stage.GetPrimAtPath(p)
+            if prim and prim.IsValid():
+                img = UsdGeom.Imageable(prim)
+                if img:
+                    img.GetVisibilityAttr().Clear()
+
+
+def _collect_specs_with_visibility(spec, result: list) -> None:
+    if "visibility" in spec.attributes:
+        result.append(spec.path)
+    for child in spec.nameChildren:
+        _collect_specs_with_visibility(child, result)
+
+
 # -----------------------------
 # Visibility helpers
 # -----------------------------
@@ -600,6 +627,7 @@ def reset_view() -> Dict[str, Any]:
         prev_map = _capture_visibility_snapshot(stage, current_touched)
         new_map = {p: None for p in current_touched}
         applied = _apply_visibility_map(stage, new_map)
+        _clear_all_session_visibility(stage)
 
     prev_active_view = ops_state.active_view_to_dict(st.active_view)
     new_active_view = ops_state.active_view_to_dict(ops_state.ActiveViewState())
@@ -616,6 +644,7 @@ def reset_view() -> Dict[str, Any]:
     st.undo_stack.append(reset_entry)
     st.redo_stack.clear()
     st.active_view = ops_state.ActiveViewState()
+    st.active_workset = None
 
     _emit_undo_redo_changed()
     _emit_active_view_changed()
@@ -652,9 +681,13 @@ def scene_undo() -> Dict[str, Any]:
         applied = _apply_material_binding_map(stage, entry.previous_visibility)
     else:
         applied = _apply_visibility_map(stage, entry.previous_visibility)
+        # If undoing back to baseline (all None), clear session layer entirely
+        if all(v is None for v in entry.previous_visibility.values()):
+            _clear_all_session_visibility(stage)
 
     st.active_view = ops_state.active_view_from_dict(entry.previous_active_view)
     st.redo_stack.append(entry)
+    st.active_workset = None
 
     _emit_undo_redo_changed()
     _emit_active_view_changed()
@@ -739,7 +772,7 @@ def _compute_target_camera_pose(centroid, radius):
     import math
     from pxr import Gf
 
-    distance = radius * 3.0
+    distance = radius * 2.5
 
     # Approach from front-right-above: azimuth=30deg, elevation=-20deg
     azimuth = math.radians(30.0)
