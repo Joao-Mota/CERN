@@ -27,17 +27,26 @@ class CatalogWindow:
                 self._counts_label = ui.Label("", height=18, style={"color": 0xFF888888})
 
                 ui.Separator()
-                self._build_controls()
-
-                ui.Separator()
                 self._build_active_view_block()
 
                 ui.Separator()
                 self._build_workset_block()
 
                 ui.Separator()
-                self._results_label = ui.Label("Results: 0", height=18)
-                self._results_stack = ui.VStack(spacing=4, height=0)
+                self._build_controls()
+
+                self._results_header = ui.HStack(spacing=6, height=18, visible=False)
+                with self._results_header:
+                    ui.Label("RESULTS", height=18, style={"color": 0xFF999999, "font_size": 11})
+                    self._results_label = ui.Label("0", height=18, style={"color": 0xFF888888})
+                self._results_scroll = ui.ScrollingFrame(
+                    height=200,
+                    visible=False,
+                    horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
+                    vertical_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
+                )
+                with self._results_scroll:
+                    self._results_stack = ui.VStack(spacing=2)
 
         ops_state.subscribe(self._on_ops_event)
 
@@ -56,13 +65,12 @@ class CatalogWindow:
         self._window = None
 
     def _build_controls(self):
-        # Search row: mode + query + search button + "..." catalog menu
+        ui.Label("SEARCH", height=18, style={"color": 0xFF999999, "font_size": 11})
+        # Search row
         with ui.HStack(spacing=6, height=28):
-            self._mode_combo = ui.ComboBox(0, "Design ID", "Instance ID", "Occurrence ID", width=110)
             self._query_field = ui.StringField()
             self._query_field.model.set_value("")
             ui.Button("Search", width=60, clicked_fn=self._on_search)
-            ui.Button("...", width=28, clicked_fn=self._on_catalog_menu, tooltip="Catalog options")
 
         # Result actions
         with ui.HStack(spacing=6, height=28):
@@ -71,24 +79,31 @@ class CatalogWindow:
             ui.Button("Ghost Others", clicked_fn=self._on_ghost_results)
             ui.Button("Show Only", clicked_fn=self._on_show_only_results)
 
-        # Agent mode — small, tucked away
-        with ui.HStack(spacing=6, height=22):
-            ui.Label("Agent:", width=40, style={"color": 0xFF888888})
-            initial_idx = 1 if ops_state.get_assistant_mode() else 0
-            self._agent_mode_combo = ui.ComboBox(initial_idx, "Bounded", "Assistant", width=120)
-            model = self._agent_mode_combo.model
-            idx_model = model.get_item_value_model(None, 0)
-            idx_model.add_value_changed_fn(self._on_agent_mode_changed)
+
 
     def _build_active_view_block(self):
-        self._active_mode_label = ui.Label("No active view", height=18)
-        self._active_counts_label = ui.Label("", height=18, visible=False, style={"color": 0xFF888888})
-        self._active_source_label = ui.Label("", height=18, visible=False, style={"color": 0xFF888888})
+
 
         with ui.HStack(spacing=6, height=28):
             self._undo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/undo.svg", image_width=20, image_height=20, clicked_fn=self._on_undo, tooltip="Undo last view change")
             self._redo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/redo.svg", image_width=20, image_height=20, clicked_fn=self._on_redo, tooltip="Redo last view change")
             self._reset_view_btn = ui.Button("Reset View", clicked_fn=self._on_reset_view)
+            ui.Spacer()
+            ui.Label("Fly-to:", width=40, style={"color": 0xFF888888})
+            self._cam_anim_enabled = ops_api.get_camera_anim_enabled()
+            self._cam_anim_btn = ui.Button(
+                "ON" if self._cam_anim_enabled else "OFF",
+                width=46,
+                height=22,
+                tooltip="Toggle smooth camera animation",
+                clicked_fn=self._on_cam_anim_toggle,
+                style={
+                    "background_color": 0xFF4CAF50 if self._cam_anim_enabled else 0xFF555555,
+                    "color": 0xFFFFFFFF,
+                    "border_radius": 11,
+                    "font_size": 11,
+                },
+            )
 
     def _build_workset_block(self):
         ui.Label("WORKSETS", height=18, style={"color": 0xFF999999, "font_size": 11})
@@ -113,13 +128,6 @@ class CatalogWindow:
         if event_name == ops_state.CATALOG_STATUS_CHANGED:
             self._refresh_status()
 
-        elif event_name == getattr(ops_state, "ASSISTANT_MODE_CHANGED", "cern.assistant_mode.changed"):
-            enabled = bool(payload.get("enabled"))
-            try:
-                idx_model = self._agent_mode_combo.model.get_item_value_model(None, 0)
-                idx_model.set_value(1 if enabled else 0)
-            except Exception:
-                pass
 
         elif event_name == getattr(ops_state, "VIEW_STATE_CHANGED", "view_state_changed"):
             self._refresh_active_view_ui()
@@ -174,25 +182,12 @@ class CatalogWindow:
             self._status_dot.text = "o"
             self._status_label.text = "No stage loaded"
             self._counts_label.text = ""
-            self._active_mode_label.text = "No active view"
-            self._active_counts_label.text = ""
-            self._active_source_label.text = ""
+
             self._worksets_stack.clear()
 
     # -------------------------
     # Helpers
     # -------------------------
-
-    def _get_mode(self) -> str:
-        modes = ["design_id", "instance_id", "occurrence_id"]
-        idx = 0
-        try:
-            m = self._mode_combo.model
-            idx_model = m.get_item_value_model(None, 0)
-            idx = int(idx_model.get_value_as_int())
-        except Exception:
-            idx = 0
-        return modes[idx] if 0 <= idx < len(modes) else "design_id"
 
     def _get_query_text(self) -> str:
         try:
@@ -210,29 +205,6 @@ class CatalogWindow:
     # Catalog callbacks
     # -------------------------
 
-    def _on_rebuild(self):
-        try:
-            ops_api.rebuild_catalog_for_stage()
-            ops_api.refresh_catalog_state(emit_event=True)
-            self._refresh_worksets()
-        except Exception as e:
-            self._set_info_status(f"Catalog rebuild failed: {e}")
-
-    def _on_reload(self):
-        try:
-            ops_api.clear_catalog_cache()
-            ops_api.refresh_catalog_state(emit_event=True)
-            self._refresh_worksets()
-        except Exception as e:
-            self._set_info_status(f"Catalog reload failed: {e}")
-
-    def _on_catalog_menu(self):
-        self._catalog_menu = ui.Menu("Catalog")
-        with self._catalog_menu:
-            ui.MenuItem("Rebuild Catalog", triggered_fn=self._on_rebuild)
-            ui.MenuItem("Reload Catalog", triggered_fn=self._on_reload)
-        self._catalog_menu.show()
-
     def _on_search(self):
         self._catalog = ops_api.load_catalog_for_stage()
         if not self._catalog:
@@ -245,16 +217,17 @@ class CatalogWindow:
             self._set_results([])
             return
 
-        mode = self._get_mode()
         index = self._catalog.get("index", {})
         items = self._catalog.get("items", [])
 
-        if mode == "design_id":
-            idxs = index.get("by_design_id", {}).get(text, [])
-        elif mode == "instance_id":
-            idxs = index.get("by_instance_id", {}).get(text, [])
-        else:
-            idxs = index.get("by_occurrence_id", {}).get(text, [])
+        # Search across all indexes, deduplicate preserving order
+        seen = set()
+        idxs = []
+        for key in ["by_design_id", "by_instance_id", "by_occurrence_id"]:
+            for i in index.get(key, {}).get(text, []):
+                if i not in seen:
+                    seen.add(i)
+                    idxs.append(i)
 
         res = [items[i] for i in idxs[:_MAX_RESULTS]]
         self._set_results(res, total=len(idxs))
@@ -332,6 +305,20 @@ class CatalogWindow:
             self._set_info_status(f"Reset View failed: {result.get('error', 'unknown_error')}")
         else:
             self._set_info_status("View reset to baseline.")
+
+    def _on_cam_anim_changed(self, model):
+        ops_api.set_camera_anim_enabled(model.get_value_as_bool())
+
+    def _on_cam_anim_toggle(self):
+        self._cam_anim_enabled = not self._cam_anim_enabled
+        ops_api.set_camera_anim_enabled(self._cam_anim_enabled)
+        self._cam_anim_btn.text = "ON" if self._cam_anim_enabled else "OFF"
+        self._cam_anim_btn.set_style({
+            "background_color": 0xFF4CAF50 if self._cam_anim_enabled else 0xFF555555,
+            "color": 0xFFFFFFFF,
+            "border_radius": 11,
+            "font_size": 11,
+        })
 
     # -------------------------
     # Workset callbacks
@@ -430,35 +417,7 @@ class CatalogWindow:
             self._counts_label.text = ""
 
     def _refresh_active_view_ui(self):
-        st = ops_state.get_state()
-        av = getattr(st, "active_view", None)
-
-        if not av or av.mode == "none":
-            self._active_mode_label.text = "No active view"
-            self._active_counts_label.visible = False
-            self._active_counts_label.text = ""
-            self._active_source_label.visible = False
-            self._active_source_label.text = ""
-            return
-
-        pretty_mode = {
-            "ghost_except": "Ghost Others",
-            "hide_except": "Show Only",
-        }.get(av.mode, av.mode)
-
-        focus_count = len(av.focus_paths or [])
-        affected_count = len(av.affected_paths or [])
-        source = av.source_query or "-"
-
-        self._active_mode_label.text = f"View: {pretty_mode}  |  {focus_count} focus  |  {affected_count} affected"
-        if source != "-":
-            self._active_counts_label.visible = True
-            self._active_counts_label.text = f"Query: {source}"
-        else:
-            self._active_counts_label.visible = False
-            self._active_counts_label.text = ""
-        self._active_source_label.visible = False
-        self._active_source_label.text = ""
+        pass  # active view labels removed — undo/redo buttons handle state feedback
 
     def _refresh_undo_redo_ui(self):
         st = ops_state.get_state()
@@ -505,17 +464,21 @@ class CatalogWindow:
     def _set_results(self, results, total=None):
         self._results = results
         total = len(results) if total is None else total
-        self._results_label.text = f"Results: {total} (showing {len(results)})"
+        has_results = total > 0
+
+        self._results_header.visible = has_results
+        self._results_scroll.visible = has_results
+        self._results_label.text = f"{total} (showing {len(results)})" if total != len(results) else str(total)
 
         self._results_stack.clear()
         with self._results_stack:
             for r in results:
-                disp = r.get("display_name") or "(no display)"
-                p = r.get("prim_path") or ""
-                row_text = f"{disp}\n{p}"
+                disp = r.get("display_name") or "(no name)"
+                design_id = r.get("design_id") or ""
+                row_text = f"{disp}" if not design_id else f"{disp}  —  {design_id}"
                 ui.Button(
                     row_text,
-                    height=44,
+                    height=28,
                     clicked_fn=lambda rr=r: self._select_paths([rr["prim_path"]]),
                 )
 
@@ -550,12 +513,3 @@ class CatalogWindow:
 
     def set_visible(self, v: bool):
         self._window.visible = bool(v)
-
-    def _on_agent_mode_changed(self, model):
-        try:
-            idx = int(model.get_value_as_int())
-        except Exception:
-            idx = 0
-
-        # 0 = Bounded, 1 = Assistant
-        ops_state.set_assistant_mode(idx == 1, emit_event=True)

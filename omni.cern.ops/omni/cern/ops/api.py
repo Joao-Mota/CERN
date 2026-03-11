@@ -17,6 +17,9 @@ from .scene import (
     reset_view,
     scene_undo,
     scene_redo,
+    focus_on,
+    set_camera_animation_enabled,
+    get_camera_animation_enabled,
 )
 from .worksets import (
     list_worksets,
@@ -361,6 +364,14 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 # Tool facade for ChatUSDModel
 # ------------------------------
 
+
+def set_camera_anim_enabled(enabled: bool) -> None:
+    set_camera_animation_enabled(enabled)
+
+def get_camera_anim_enabled() -> bool:
+    return get_camera_animation_enabled()
+
+
 class CernOpsAPI:
     """
     Deterministic operator façade exposed to the ChatUSD agent.
@@ -380,6 +391,7 @@ class CernOpsAPI:
             "cern.scene.reset_view": self.scene_reset_view,
             "cern.scene.undo": self.scene_undo,
             "cern.scene.redo": self.scene_redo,
+            "cern.scene.focus_on": self.scene_focus_on,
             "cern.search.text": self.scene_search_text,
             "cern.workset.save": self.workset_save,
             "cern.workset.list": self.workset_list,
@@ -593,6 +605,30 @@ class CernOpsAPI:
                         "Use when the user says 'redo' or wants to reapply the last reverted scene action."
                     ),
                     "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.focus_on",
+                    "description": (
+                        "Frame the viewport camera smoothly on the given prim paths. "
+                        "Use when the user says 'zoom to', 'focus on', 'look at', 'fly to', "
+                        "'center on', or 'show me' a specific element. "
+                        "Call cern.resolve.design_id first if you only have a design_id. "
+                        "Camera is released after framing so the user can move freely."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "prim_paths": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Resolved USD prim paths to frame the camera on.",
+                            },
+                        },
+                        "required": ["prim_paths"],
+                    },
                 },
             },
             {
@@ -816,6 +852,9 @@ class CernOpsAPI:
 
     def scene_redo(self) -> Dict[str, Any]:
         return scene_redo()
+
+    def scene_focus_on(self, prim_paths: List[str]) -> Dict[str, Any]:
+        return focus_on(prim_paths)
 
     def scene_search_text(self, query: str, max_results: int = 20) -> Dict[str, Any]:
         return search_text(query, max_results=max_results)

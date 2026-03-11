@@ -309,6 +309,18 @@ class CERNToolModifier(NetworkModifier):
                 if not found:
                     resolved[k] = v
             else:
+                # Handle stringified list e.g. "['path1', 'path2']"
+                if isinstance(v, str):
+                    stripped = v.strip()
+                    if stripped.startswith("[") and stripped.endswith("]"):
+                        try:
+                            import ast as _ast
+                            parsed_list = _ast.literal_eval(stripped)
+                            if isinstance(parsed_list, list):
+                                resolved[k] = parsed_list
+                                continue
+                        except Exception:
+                            pass
                 resolved[k] = v
         return resolved
 
@@ -462,7 +474,6 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         super().__init__(*args, **kwargs)
 
         self._enable_bounded_ops = enable_bounded_ops
-        self._assistant_mode = False
         self._cern_chat_agent_name = None
         self._cern_tool_modifier = None
 
@@ -771,13 +782,10 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         prompt_parts = [
             base.strip(),
             textwrap.dedent(shared).strip(),
-            textwrap.dedent(assistant if self._assistant_mode else bounded).strip(),
+            textwrap.dedent(bounded).strip(),
             textwrap.dedent(scene_guidance).strip(),
             textwrap.dedent(workset_guidance).strip(),
             textwrap.dedent(search_guidance).strip(),
         ]
 
         return "\n\n".join(part for part in prompt_parts if part)
-
-    def set_assistant_mode(self, enabled: bool):
-        self._assistant_mode = bool(enabled)

@@ -10,7 +10,6 @@ WORKSETS_CHANGED = "worksets_changed"
 VIEW_STATE_CHANGED = "view_state_changed"
 UNDO_REDO_CHANGED = "undo_redo_changed"
 RESET = "reset"
-ASSISTANT_MODE_CHANGED = "cern.assistant_mode.changed"
 
 Listener = Callable[[str, Dict[str, Any]], None]
 
@@ -34,6 +33,8 @@ class UndoEntry:
     new_visibility: Dict[str, Optional[str]] = field(default_factory=dict)
     previous_active_view: Optional[Dict[str, Any]] = None
     new_active_view: Optional[Dict[str, Any]] = None
+    camera_pose_before: Optional[Dict[str, Any]] = None  # {"translate": [...], "rotateXYZ": [...]}
+    camera_pose_after: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -42,8 +43,6 @@ class OpsState:
 
     catalog_status: Dict[str, Any] = field(default_factory=dict)
     catalog: Optional[Dict[str, Any]] = None
-
-    assistant_mode: bool = False
 
     active_view: ActiveViewState = field(default_factory=ActiveViewState)
 
@@ -81,15 +80,6 @@ def emit(event_name: str, payload: Dict[str, Any] | None = None) -> None:
             print(f"[omni.cern.ops] listener error on {event_name}: {e}")
 
 
-def get_assistant_mode() -> bool:
-    return bool(get_state().assistant_mode)
-
-
-def set_assistant_mode(enabled: bool, emit_event: bool = True):
-    st = get_state()
-    st.assistant_mode = bool(enabled)
-    if emit_event:
-        emit(ASSISTANT_MODE_CHANGED, {"enabled": st.assistant_mode})
 
 
 def active_view_to_dict(v: ActiveViewState) -> Dict[str, Any]:

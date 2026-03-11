@@ -9,6 +9,16 @@ from . import state as ops_state
 
 
 _GHOST_SCOPE_PATH = "/__CERNGhosting"
+
+# Camera animation toggle — can be set at runtime
+_CAMERA_ANIMATION_ENABLED = True
+
+def set_camera_animation_enabled(enabled: bool) -> None:
+    global _CAMERA_ANIMATION_ENABLED
+    _CAMERA_ANIMATION_ENABLED = bool(enabled)
+
+def get_camera_animation_enabled() -> bool:
+    return _CAMERA_ANIMATION_ENABLED
 _GHOST_MATERIAL_PATH = f"{_GHOST_SCOPE_PATH}/GhostMaterial"
 
 
@@ -361,6 +371,41 @@ def _emit_undo_redo_changed():
     )
 
 
+
+def _capture_camera_pose(stage) -> Optional[dict]:
+    """Capture current camera translate + rotateXYZ as a plain dict."""
+    try:
+        from pxr import UsdGeom
+        cam_prim = stage.GetPrimAtPath("/OmniverseKit_Persp")
+        if not cam_prim or not cam_prim.IsValid():
+            return None
+        ops_list = {op.GetOpName(): op for op in UsdGeom.Xformable(cam_prim).GetOrderedXformOps()}
+        t = ops_list.get("xformOp:translate")
+        r = ops_list.get("xformOp:rotateXYZ")
+        if t is None or r is None:
+            return None
+        tv = t.Get()
+        rv = r.Get()
+        return {"translate": [tv[0], tv[1], tv[2]], "rotateXYZ": [rv[0], rv[1], rv[2]]}
+    except Exception:
+        return None
+
+
+def _restore_camera_pose(stage, pose: dict) -> None:
+    """Animate camera back to a previously captured pose."""
+    if not pose or not _CAMERA_ANIMATION_ENABLED:
+        return
+    import asyncio
+    from pxr import Gf
+    target_pos = Gf.Vec3d(*pose["translate"])
+    target_rot = Gf.Vec3f(*pose["rotateXYZ"])
+    async def _run():
+        try:
+            await _animate_camera_to(stage, target_pos, target_rot)
+        except Exception:
+            pass
+    asyncio.ensure_future(_run())
+
 def _record_operation(
     *,
     action: str,
@@ -370,6 +415,7 @@ def _record_operation(
     new_visibility: Dict[str, Optional[str]],
     previous_active_view: Dict[str, Any],
     new_active_view: Dict[str, Any],
+    camera_pose_before: Optional[dict] = None,
 ) -> None:
     st = ops_state.get_state()
     entry = ops_state.UndoEntry(
@@ -380,6 +426,7 @@ def _record_operation(
         new_visibility=dict(new_visibility),
         previous_active_view=dict(previous_active_view),
         new_active_view=dict(new_active_view),
+        camera_pose_before=camera_pose_before,
     )
     st.undo_stack.append(entry)
     st.redo_stack.clear()
@@ -432,6 +479,7 @@ def ghost_except(
     }
     st.active_view = ops_state.active_view_from_dict(new_active_view)
 
+    _cam_pose_before = _capture_camera_pose(stage)
     _record_operation(
         action="ghost_except",
         label=new_active_view["label"],
@@ -440,8 +488,10 @@ def ghost_except(
         new_visibility=new_binding_map,
         previous_active_view=prev_active_view,
         new_active_view=new_active_view,
+        camera_pose_before=_cam_pose_before,
     )
     _emit_active_view_changed()
+    _auto_frame(keep_paths)
 
     return {
         "ok": True,
@@ -493,6 +543,7 @@ def hide_except(
     }
     st.active_view = ops_state.active_view_from_dict(new_active_view)
 
+    _cam_pose_before = _capture_camera_pose(stage)
     _record_operation(
         action="hide_except",
         label=new_active_view["label"],
@@ -501,8 +552,10 @@ def hide_except(
         new_visibility=new_map,
         previous_active_view=prev_active_view,
         new_active_view=new_active_view,
+        camera_pose_before=_cam_pose_before,
     )
     _emit_active_view_changed()
+    _auto_frame(keep_paths)
 
     return {
         "ok": True,
@@ -566,6 +619,13 @@ def reset_view() -> Dict[str, Any]:
 
     _emit_undo_redo_changed()
     _emit_active_view_changed()
+    # Restore camera to pose before the first operation in the undo stack
+    first_pose = next(
+        (e.camera_pose_before for e in st.undo_stack if e.camera_pose_before),
+        reset_entry.camera_pose_before,
+    )
+    if first_pose:
+        _restore_camera_pose(stage, first_pose)
 
     return {
         "ok": True,
@@ -598,6 +658,8 @@ def scene_undo() -> Dict[str, Any]:
 
     _emit_undo_redo_changed()
     _emit_active_view_changed()
+    if entry.camera_pose_before:
+        _restore_camera_pose(stage, entry.camera_pose_before)
 
     return {
         "ok": True,
@@ -607,6 +669,175 @@ def scene_undo() -> Dict[str, Any]:
         "affected_paths": list(entry.touched_paths),
         "undo_hint": "Use cern.scene.redo to reapply.",
     }
+
+
+def _compute_prims_centroid_and_radius(stage, prim_paths: List[str]):
+    """Returns (centroid: Gf.Vec3d, radius: float) for the bounding box of prim_paths."""
+    from pxr import UsdGeom, Gf
+    bbox_cache = UsdGeom.BBoxCache(0, ["default", "render"])
+    combined = None
+    for p in prim_paths:
+        prim = stage.GetPrimAtPath(p)
+        if not prim or not prim.IsValid():
+            continue
+        try:
+            bbox = bbox_cache.ComputeWorldBound(prim)
+            rng = bbox.GetRange()
+            if rng.IsEmpty():
+                continue
+            combined = rng if combined is None else Gf.Range3d(
+                Gf.Vec3d(min(combined.GetMin()[i], rng.GetMin()[i]) for i in range(3)),
+                Gf.Vec3d(max(combined.GetMax()[i], rng.GetMax()[i]) for i in range(3)),
+            )
+        except Exception:
+            continue
+
+    if combined is None or combined.IsEmpty():
+        return None, None
+
+    centroid = (combined.GetMin() + combined.GetMax()) * 0.5
+    radius = (combined.GetMax() - combined.GetMin()).GetLength() * 0.5
+    return centroid, max(radius, 1.0)
+
+
+def _smooth_step(t: float) -> float:
+    """Smooth ease-in-out curve: 3t^2 - 2t^3"""
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _lerp_vec3(a, b, t):
+    from pxr import Gf
+    return Gf.Vec3d(
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    )
+
+
+def _lerp_angles(a, b, t):
+    """Lerp rotation angles, handling wrap-around."""
+    from pxr import Gf
+    def lerp_angle(av, bv):
+        diff = bv - av
+        while diff > 180: diff -= 360
+        while diff < -180: diff += 360
+        return av + diff * t
+    return Gf.Vec3f(
+        lerp_angle(a[0], b[0]),
+        lerp_angle(a[1], b[1]),
+        lerp_angle(a[2], b[2]),
+    )
+
+
+def _compute_target_camera_pose(centroid, radius):
+    """
+    Compute a good camera position looking at centroid from a fixed offset direction.
+    Distance is 2.5x the bounding radius, camera tilted slightly down.
+    Returns (position: Gf.Vec3d, rotXYZ: Gf.Vec3f)
+    """
+    import math
+    from pxr import Gf
+
+    distance = radius * 3.0
+
+    # Approach from front-right-above: azimuth=30deg, elevation=-20deg
+    azimuth = math.radians(30.0)
+    elevation = math.radians(-20.0)
+
+    dx = distance * math.cos(elevation) * math.sin(azimuth)
+    dy = -distance * math.sin(elevation)
+    dz = distance * math.cos(elevation) * math.cos(azimuth)
+
+    position = Gf.Vec3d(
+        centroid[0] + dx,
+        centroid[1] + dy,
+        centroid[2] + dz,
+    )
+
+    rot_x = math.degrees(elevation)       # tilt down
+    rot_y = math.degrees(azimuth)         # pan left/right
+    rotation = Gf.Vec3f(float(rot_x), float(rot_y), 0.0)
+
+    return position, rotation
+
+
+async def _animate_camera_to(stage, target_pos, target_rot, frames: int = 40):
+    """Animate the camera from its current pose to target_pos/target_rot over N frames."""
+    import omni.kit.app
+    from pxr import UsdGeom, Gf
+
+    cam_prim = stage.GetPrimAtPath("/OmniverseKit_Persp")
+    if not cam_prim or not cam_prim.IsValid():
+        return
+
+    xf = UsdGeom.Xformable(cam_prim)
+    ops_list = {op.GetOpName(): op for op in xf.GetOrderedXformOps()}
+
+    translate_op = ops_list.get("xformOp:translate")
+    rotate_op = ops_list.get("xformOp:rotateXYZ")
+
+    if translate_op is None or rotate_op is None:
+        return
+
+    start_pos = Gf.Vec3d(translate_op.Get())
+    start_rot = Gf.Vec3f(rotate_op.Get())
+
+    session_layer = stage.GetSessionLayer()
+
+    for i in range(1, frames + 1):
+        t = _smooth_step(i / frames)
+        new_pos = _lerp_vec3(start_pos, target_pos, t)
+        new_rot = _lerp_angles(start_rot, target_rot, t)
+
+        with Usd.EditContext(stage, session_layer):
+            translate_op.Set(new_pos)
+            rotate_op.Set(new_rot)
+
+        await omni.kit.app.get_app().next_update_async()
+
+
+def _auto_frame(prim_paths: List[str]) -> None:
+    """Silently animate camera to frame prim_paths after a scene op. Errors are non-fatal."""
+    import asyncio
+    async def _run():
+        try:
+            if not _CAMERA_ANIMATION_ENABLED:
+                return
+            stage = get_stage()
+            if stage is None:
+                return
+            centroid, radius = _compute_prims_centroid_and_radius(stage, prim_paths)
+            if centroid is None:
+                return
+            target_pos, target_rot = _compute_target_camera_pose(centroid, radius)
+            await _animate_camera_to(stage, target_pos, target_rot)
+            # Store final camera pose on the last undo entry so redo can restore it
+            st = ops_state.get_state()
+            if st.undo_stack:
+                st.undo_stack[-1].camera_pose_after = _capture_camera_pose(stage)
+        except Exception:
+            pass
+    asyncio.ensure_future(_run())
+
+
+def focus_on(prim_paths: List[str]) -> Dict[str, Any]:
+    """Smoothly animate the viewport camera to frame the given prim paths."""
+    import asyncio
+    async def _run():
+        try:
+            stage = get_stage()
+            if stage is None:
+                return
+            centroid, radius = _compute_prims_centroid_and_radius(stage, prim_paths)
+            if centroid is None:
+                return
+            target_pos, target_rot = _compute_target_camera_pose(centroid, radius)
+            await _animate_camera_to(stage, target_pos, target_rot)
+        except Exception:
+            pass
+    asyncio.ensure_future(_run())
+    return {"ok": True, "framed_count": len(prim_paths)}
 
 
 def scene_redo() -> Dict[str, Any]:
@@ -632,6 +863,8 @@ def scene_redo() -> Dict[str, Any]:
 
     _emit_undo_redo_changed()
     _emit_active_view_changed()
+    if entry.camera_pose_after:
+        _restore_camera_pose(stage, entry.camera_pose_after)
 
     return {
         "ok": True,
