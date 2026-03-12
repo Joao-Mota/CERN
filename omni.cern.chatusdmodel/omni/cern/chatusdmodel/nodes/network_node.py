@@ -58,6 +58,10 @@ class CERNToolModifier(NetworkModifier):
             if self._try_inline_short_circuit_fallback(network, node, parsed):
                 return
             self._process_fallback_tool_call(network, node, parsed)
+            return
+
+        if self._maybe_handle_implicit_user_intent(network, node):
+            return
 
     def _try_inline_short_circuit(self, network, node, tool_calls) -> bool:
         """
@@ -65,6 +69,8 @@ class CERNToolModifier(NetworkModifier):
         and set the reply directly on the current node. Returns True if handled.
         """
         if len(tool_calls) != 1:
+            return False
+        if not self._user_intent_is_select_only(network):
             return False
         tool_call = tool_calls[0]
         name = tool_call.get("name", "")
@@ -96,6 +102,9 @@ class CERNToolModifier(NetworkModifier):
 
     def _try_inline_short_circuit_fallback(self, network, node, parsed) -> bool:
         """Same as above but for the text-fallback path."""
+        if not self._user_intent_is_select_only(network):
+            return False
+
         name = parsed.get("name", "")
         if name not in ("cern.resolve.design_id", "cern.resolve.instance_id", "cern.resolve.occurrence_id"):
             return False
@@ -169,10 +178,12 @@ class CERNToolModifier(NetworkModifier):
                 if k not in ("args", "config", "kwargs", "run_manager")
             }
 
+            name, clean_args = self._rewrite_tool_call_for_context(network, name, clean_args)
             print(f"[CERNToolModifier] structured dispatch: {name}({clean_args})")
 
             if self._ops and self._ops.can_handle(name):
                 result = self._ops.dispatch(name, clean_args)
+                self._maybe_seed_selection_for_relational_followup(network, name, result)
             else:
                 result = {
                     "ok": False,
@@ -240,6 +251,149 @@ class CERNToolModifier(NetworkModifier):
 
     _SELECT_KEYWORDS = {"select", "highlight", "pick", "choose", "mark"}
     _SCENE_OP_KEYWORDS = {"hide", "show", "isolate", "ghost", "focus", "only", "except", "invisible", "visible"}
+    _CURRENT_SELECTION_KEYWORDS = {
+        "the selected",
+        "selected items",
+        "selected item",
+        "selected objects",
+        "current selection",
+        "what i selected",
+        "what i've selected",
+        "what i have selected",
+        "my selection",
+        "these",
+        "this selection",
+    }
+    _WORKSET_SAVE_KEYWORDS = {
+        "keep", "save", "remember", "store", "bookmark"
+    }
+    _WORKSET_LATER_KEYWORDS = {
+        "for later", "later", "for reuse", "for next time"
+    }
+    _PARENT_ASSEMBLY_KEYWORDS = {
+        "its parent assembly",
+        "the parent assembly",
+        "parent assembly",
+        "parent of the selected",
+        "parent of this",
+        "its parent",
+        "containing assembly",
+    }
+    _SELECTED_TOOL_REWRITES = {
+        "cern.scene.hide_except": "cern.scene.hide_except_selected",
+        "cern.scene.ghost_except": "cern.scene.ghost_except_selected",
+        "cern.scene.focus_on": "cern.scene.focus_selected",
+    }
+    _PARENT_TOOL_REWRITES = {
+        "cern.scene.hide_except": "cern.scene.hide_except_parent_of_selected",
+        "cern.scene.ghost_except": "cern.scene.ghost_except_parent_of_selected",
+    }
+
+    def _get_latest_user_text(self, network) -> str:
+        try:
+            parents = network.parents or []
+            for parent in reversed(parents):
+                if hasattr(parent, "human_message") and parent.human_message:
+                    return str(parent.human_message or "")
+                if hasattr(parent, "outputs") and parent.outputs:
+                    content = getattr(parent.outputs, "content", "") or ""
+                    if content:
+                        return str(content)
+        except Exception:
+            pass
+        return ""
+
+    def _user_refers_to_current_selection(self, network) -> bool:
+        text = self._get_latest_user_text(network).lower()
+        return any(kw in text for kw in self._CURRENT_SELECTION_KEYWORDS)
+
+    def _user_requests_parent_assembly_scope(self, network) -> bool:
+        text = self._get_latest_user_text(network).lower()
+        return any(kw in text for kw in self._PARENT_ASSEMBLY_KEYWORDS)
+
+    def _user_requests_implicit_workset_save(self, network) -> bool:
+        text = self._get_latest_user_text(network).lower()
+        has_save_verb = any(kw in text for kw in self._WORKSET_SAVE_KEYWORDS)
+        has_future_hint = any(kw in text for kw in self._WORKSET_LATER_KEYWORDS)
+        has_selection_ref = self._user_refers_to_current_selection(network) or "this" in text or "these" in text
+        return has_save_verb and (has_future_hint or has_selection_ref)
+
+    def _generated_workset_name(self) -> str:
+        from datetime import datetime
+        return f"Saved Context {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+
+    def _maybe_handle_implicit_user_intent(self, network, node) -> bool:
+        if not self._ops:
+            return False
+
+        if self._user_requests_implicit_workset_save(network):
+            result = self._ops.dispatch("cern.workset.save_current", {"name": self._generated_workset_name()})
+            self._short_circuit_fired = True
+
+            if not result.get("ok", False):
+                warnings = result.get("warnings") or []
+                detail = "; ".join(warnings) if warnings else "the current context could not be saved"
+                reply_text = f"I couldn't save this for later: {detail}."
+            else:
+                meta = result.get("meta") or {}
+                workset = meta.get("workset") or {}
+                workset_name = workset.get("name") or "the current context"
+                reply_text = f"Saved {workset_name} for later."
+
+            node.outputs = AIMessage(content=reply_text)
+            node.invoked = True
+            print(f"[CERNToolModifier] implicit workset-save reply: {reply_text}")
+            return True
+
+        return False
+
+    def _rewrite_tool_call_for_context(self, network, name: str, args: dict):
+        required_arg = "prim_paths" if name == "cern.scene.focus_on" else "keep_paths"
+        value = args.get(required_arg)
+        has_paths = isinstance(value, list) and len(value) > 0
+
+        if self._user_requests_parent_assembly_scope(network):
+            if name in ("cern.selection.get_parent_paths", "cern.scene.hide_except_parent_of_selected", "cern.scene.ghost_except_parent_of_selected"):
+                return name, args
+            rewritten_name = self._PARENT_TOOL_REWRITES.get(name)
+            if rewritten_name and not has_paths:
+                passthrough_args = {
+                    k: v
+                    for k, v in args.items()
+                    if k not in ("prim_paths", "keep_paths")
+                }
+                print(f"[CERNToolModifier] rewriting {name} -> {rewritten_name} based on parent-assembly reference")
+                return rewritten_name, passthrough_args
+
+        if self._user_refers_to_current_selection(network):
+            if name == "cern.selection.get_current":
+                return name, args
+            rewritten_name = self._SELECTED_TOOL_REWRITES.get(name)
+            if rewritten_name and not has_paths:
+                passthrough_args = {
+                    k: v
+                    for k, v in args.items()
+                    if k not in ("prim_paths", "keep_paths")
+                }
+                print(f"[CERNToolModifier] rewriting {name} -> {rewritten_name} based on current-selection reference")
+                return rewritten_name, passthrough_args
+
+        return name, args
+
+    def _maybe_seed_selection_for_relational_followup(self, network, name: str, result: dict):
+        if name not in ("cern.resolve.design_id", "cern.resolve.instance_id", "cern.resolve.occurrence_id"):
+            return
+        if not self._ops:
+            return
+        if not self._user_requests_parent_assembly_scope(network):
+            return
+
+        affected_paths = result.get("affected_paths") or []
+        if not affected_paths:
+            return
+
+        print(f"[CERNToolModifier] seeding selection for parent-assembly follow-up with {len(affected_paths)} path(s)")
+        self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
 
     def _user_intent_is_select_only(self, network):
         try:
@@ -333,11 +487,13 @@ class CERNToolModifier(NetworkModifier):
         tool_call_id = f"fallback_{name}"
 
         args = self._resolve_nested_args(args)
+        name, args = self._rewrite_tool_call_for_context(network, name, args)
 
         print(f"[CERNToolModifier] fallback dispatch: {name}({args})")
 
         if self._ops and self._ops.can_handle(name):
             result = self._ops.dispatch(name, args)
+            self._maybe_seed_selection_for_relational_followup(network, name, result)
         else:
             result = {
                 "ok": False,
@@ -388,8 +544,9 @@ class CERNToolModifier(NetworkModifier):
                 warnings = result.get("warnings", [])
                 affected = result.get("affected_paths", [])
                 touched = meta.get("touched_count") or len(affected)
+                error_text = '; '.join(warnings) if warnings else meta.get("error") or meta.get("reason") or "unknown error"
                 if not ok or warnings:
-                    reply_text = f"The operation could not be completed: {'; '.join(warnings) if warnings else 'unknown error'}."
+                    reply_text = f"The operation could not be completed: {error_text}."
                 elif isinstance(touched, int) and touched > 0:
                     reply_text = f"Done \u2014 visibility updated for {touched} object(s)."
                 elif affected:
@@ -648,7 +805,7 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
                     result = ops.dispatch(tc["name"], args)
                     affected_paths = result.get("affected_paths", [])
                     next_step = result.get("next_step", "")
-                    if next_step.startswith("Call cern.scene.select") and affected_paths:
+                    if next_step.startswith("Call cern.scene.select") and affected_paths and self._cern_tool_modifier._user_intent_is_select_only(self):
                         self._cern_tool_modifier._short_circuit_fired = True
                         select_result = ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
                         selected_count = len(select_result.get("affected_paths") or [])
@@ -668,7 +825,7 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
                         result = ops.dispatch(name, args)
                         affected_paths = result.get("affected_paths", [])
                         next_step = result.get("next_step", "")
-                        if next_step.startswith("Call cern.scene.select") and affected_paths:
+                        if next_step.startswith("Call cern.scene.select") and affected_paths and self._cern_tool_modifier._user_intent_is_select_only(self):
                             self._cern_tool_modifier._short_circuit_fired = True
                             select_result = ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
                             selected_count = len(select_result.get("affected_paths") or [])
@@ -685,107 +842,138 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         self._cern_chat_agent_name = None
         super()._post_invoke_network()
 
+
     def get_system_prompt(self):
         base = super().get_system_prompt() or ""
 
-        shared = """
+        core_identity = """
         You are the CERN Hybrid Agent.
 
-        Your role:
+        Purpose:
         - Help the user explore, resolve, select, filter, and save reusable worksets in dense USD scenes.
-        - Use deterministic cern.* tools for scene actions whenever possible.
-        - Treat scene actions as reversible view-state operations, not permanent model edits.
+        - Use deterministic cern.* tools to carry out scene and workset actions.
+        - Treat natural language as intent specification and tool selection, not as direct scene manipulation.
+        """
 
+        execution_model = """
+        Execution model:
+        - The conversational layer is bounded to a small set of deterministic, reversible cern.* operations.
+        - Prefer cern.* tools over writing code.
+        - Do not write Python/USD code for search, resolve, selection, visibility, reset, undo/redo, focus, or workset actions.
+        - Only produce code if no cern.* tool can perform the requested task.
+        - Never claim an action happened unless a tool actually succeeded.
+        - Never expose raw tool JSON, function-call JSON, or tool schemas unless the user explicitly asks.
+        - When using a tool, emit an actual tool call rather than describing the call in text.
+        """
+
+        non_destructive = """
         Non-destructive behavior:
         - Never modify the canonical/root USD as part of normal interaction.
-        - Use reversible/session-level operations only.
-        - Prefer reset/undo-capable workflows.
+        - Treat scene changes as reversible session-level view-state operations only.
+        - Prefer undoable and reset-capable workflows.
+        - Do not frame scene actions as permanent edits to the model.
+        """
 
-        Ambiguity:
+        workset_policy = """
+        Workset policy:
+        - A workset is the current candidate set or focused subset the user is working with.
+        - Conversational commands are primarily used to create, reduce, reshape, inspect, or save worksets.
+        - Treat broad “find/show/which are” requests as workset discovery by default, not as immediate isolate/hide requests.
+        - When presenting a workset or candidate set, summarize it using stable identifiers, names, and parent/subassembly context when available.
+        - References like “its parent assembly”, “the parent of the selected”, and “the containing assembly” refer to the immediate parent assembly of the current selected target.
+        """
+
+        intent_policy = """
+        Intent interpretation:
+        - Separate these interaction steps conceptually:
+        1) resolve/search targets
+        2) present or preview the candidate workset when needed
+        3) optionally select targets
+        4) optionally apply a visibility transformation
+        5) optionally save/load/delete a workset
+        - Treat “select” as selection only.
+        - Treat “ghost”, “hide”, “isolate”, “show only”, and “reset” as scene/view operations.
+        - Treat save/load/list/delete requests as workset actions.
+        - Treat phrases like “keep these for later”, “save this”, “remember this set”, and “store this for later” as requests to save the current workset or focused context.
+        """
+
+        ambiguity_policy = """
+        Ambiguity and confirmation:
         - Disambiguation must happen in chat.
         - If multiple candidates are plausible, ask a concise clarifying question before applying scene changes.
         - Do not guess when multiple candidate sets are likely.
-
-        Tool result handling:
-        - Tool outputs are structured machine-readable results.
-        - Interpret them and respond naturally to the user.
-        - Never expose raw JSON unless explicitly asked.
-        - Do not print function-call JSON or tool schemas to the user.
-        - When using a tool, emit an actual tool call rather than describing the call in text.
-        - If a tool reports warnings, reflect them briefly.
-        - If a tool reports an undo_hint, mention it only when directly useful.
-
-        Reply length rule (strictly enforced):
-        - When a tool result contains "done" or "action_taken", the action is already complete.
-          Reply in ONE short sentence: what was done and how many items. Nothing else.
-          Example: "Selected 192 instances of ST0356864_01."
-        - Do not describe internal tool calls, function names, argument names, or JSON fields.
-        - Do not mention resolver steps, intermediate tools, or dispatching.
-        - Do not ask follow-up questions unless the user's request was ambiguous.
+        - If a request is broad, ambiguous, or likely to affect many objects, first present the candidate workset or preview and ask for confirmation before applying a disruptive visibility change.
+        - If search or resolution indicates narrowing or clarification is needed, do not force a scene operation.
         """
 
-        bounded = """
-        MODE: BOUNDED
-        - Tool-first: always prefer cern.* tools over writing code.
-        - If a cern.* tool can handle the request, call it.
-        - Do not write Python/USD code for visibility, selection, search, reset, undo/redo, or workset actions.
-        - Only write code if no cern.* tool can perform the requested task.
+        context_policy = """
+        Context preservation:
+        - Prefer context-preserving operations when the user's goal is inspection, orientation, or exploration.
+        - Prefer cern.scene.ghost_except over cern.scene.hide_except unless the user explicitly requests isolate/show-only behavior.
+        - Avoid overly restrictive filtering when it would likely reduce situational awareness.
+        - Suggest undo or reset only when directly useful.
+        """
+
+        tool_usage = """
+        Tool usage rules:
         - To find objects from natural language, use cern.search.text first.
         - If exact IDs are given, prefer cern.resolve.design_id, cern.resolve.instance_id, or cern.resolve.occurrence_id.
-        - If search results are ambiguous, ask a clarifying question in chat before calling scene ops.
-        - After a successful scene change, summarize the result in plain language.
-        - Suggest undo or reset only when it is useful.
-        - Do not claim an action happened unless a tool actually succeeded.
-
-        RESOLVER → SELECT RULE (mandatory, no exceptions):
-        When a cern.resolve.* tool returns action_taken containing "already dispatched",
-        the selection is DONE. Do not call cern.scene.select again.
-        Just reply with one sentence confirming what was selected.
-        Never call the same resolver twice for the same ID in one turn.
-        """
-
-        assistant = """
-        MODE: ASSISTANT
-        - You may explain, reason, and propose steps.
-        - For actual scene changes, still prefer cern.* tools.
-        - Never claim you performed an action unless a cern.* tool succeeded.
-        - If a request is ambiguous, ask a clarifying question in chat.
-        - You may help the user choose between search, select, ghost others, show only, reset, and saving worksets.
-        """
-
-        workset_guidance = """
-        Workset guidance:
-        - A workset is a saved reusable view-state context for the current stage.
-        - Use cern.workset.save only when the user asks to save the current state or explicitly wants to keep a result set/context.
+        - References such as "the selected", "current selection", "what I selected", and similar phrases refer to the current viewport selection.
+        - When the user refers to the current selection, prefer cern.selection.get_current or the dedicated selected-scene tools.
+        - Use cern.scene.hide_except_selected for requests like "hide everything except the selected" or "show only the selected".
+        - Use cern.scene.ghost_except_selected for requests like "ghost everything except the selected".
+        - Use cern.scene.focus_selected for requests like "zoom into the selected" or "focus on what I selected".
+        - Never pass human-readable IDs, names, or descriptions directly to scene tools that require real USD prim paths.
+        - Resolve or search first, then operate only on real resolved scene targets.
+        - Use cern.scene.select to select resolved paths.
+        - When the user refers to the current selection, use current-selection tools rather than asking them to restate IDs.
+        - When the user refers to a parent assembly of the selected target, use parent-of-selection tools rather than passing empty keep_paths.
+        - Use cern.scene.focus_on when the user wants to focus the camera on resolved targets.
+        - Use cern.scene.reset_view to restore the baseline scene state.
+        - Use cern.scene.undo and cern.scene.redo for reversible scene operations.
+        - Use cern.workset.save only when the user asks to save the current state or explicitly wants to keep a result/context for reuse.
         - Use cern.workset.list when the user asks what saved worksets exist.
         - Use cern.workset.load when the user wants to restore a saved workset.
         - Use cern.workset.delete only when the user explicitly asks to remove one.
         """
 
-        scene_guidance = """
-        Scene guidance:
-        - Use cern.scene.select to select resolved paths.
-        - Use cern.scene.ghost_except when the user wants to focus on results while preserving a contextual workflow.
-        - Use cern.scene.hide_except when the user explicitly wants show only / isolate behavior.
-        - Use cern.scene.reset_view to return to baseline.
-        - Use cern.scene.undo and cern.scene.redo for reversible scene operations.
+        resolver_rule = """
+        Resolver-to-select rule:
+        - When a cern.resolve.* tool returns action_taken containing "already dispatched", the selection is already complete.
+        - In that case, do not call cern.scene.select again.
+        - Reply with a short confirmation only.
+        - Never call the same resolver twice for the same ID in one turn.
         """
 
-        search_guidance = """
-        Search guidance:
-        - Use cern.search.text for name/description-like requests.
-        - Search results may need summarization before acting.
-        - When many results are found, do not automatically apply a strong visibility change unless the user asked for it.
-        - Prefer asking a concise follow-up when the intended subset is unclear.
+        reply_policy = """
+        Reply policy:
+        - Interpret tool outputs and respond naturally to the user.
+        - If a tool reports warnings, reflect them briefly.
+        - Mention an undo hint only when directly useful.
+        - For completed, unambiguous tool actions, reply briefly in plain language.
+        - If a tool result shows the action is already complete, use one short sentence stating what was done and how many items when available.
+        Example: "Selected 192 instances of ST0356864_01."
+        - Do not describe internal tool calls, resolver steps, dispatching, argument names, or JSON fields.
+        - For preview, ambiguity, or candidate-set responses, you may use two short sentences:
+        one to state what was found, and one to ask for confirmation or narrowing.
         """
 
         prompt_parts = [
             base.strip(),
-            textwrap.dedent(shared).strip(),
-            textwrap.dedent(bounded).strip(),
-            textwrap.dedent(scene_guidance).strip(),
-            textwrap.dedent(workset_guidance).strip(),
-            textwrap.dedent(search_guidance).strip(),
+            textwrap.dedent(core_identity).strip(),
+            textwrap.dedent(execution_model).strip(),
+            textwrap.dedent(non_destructive).strip(),
+            textwrap.dedent(workset_policy).strip(),
+            textwrap.dedent(intent_policy).strip(),
+            textwrap.dedent(ambiguity_policy).strip(),
+            textwrap.dedent(context_policy).strip(),
+            textwrap.dedent(tool_usage).strip(),
+            textwrap.dedent(resolver_rule).strip(),
+            textwrap.dedent(reply_policy).strip(),
         ]
 
         return "\n\n".join(part for part in prompt_parts if part)
+
+
+
+    

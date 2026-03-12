@@ -6,6 +6,12 @@ import omni.usd
 import carb.settings
 
 from .catalog.builder import build_catalog_from_stage
+
+try:
+    from .catalog.builder import SEARCHABLE_TEXT_FIELDS
+except Exception:
+    SEARCHABLE_TEXT_FIELDS = ["display_name", "description_inst", "description_ref"]
+
 from .catalog.io import load_catalog_json, save_catalog_json
 from .usd.extract import tokenize
 from . import state as ops_state
@@ -35,7 +41,68 @@ _CATALOG_CACHE: Dict[str, Any] = {"path": None, "data": None}
 
 def get_stage():
     ctx = omni.usd.get_context()
-    return ctx.get_stage()
+    return ctx.get_stage() if ctx else None
+
+
+def get_current_selection_paths() -> List[str]:
+    ctx = omni.usd.get_context()
+    stage = ctx.get_stage() if ctx else None
+    if stage is None or ctx is None:
+        return []
+
+    try:
+        selection = ctx.get_selection()
+        if selection is None:
+            return []
+        raw_paths = selection.get_selected_prim_paths() or []
+    except Exception:
+        return []
+
+    valid: List[str] = []
+    for path in raw_paths:
+        try:
+            prim = stage.GetPrimAtPath(path)
+            if prim and prim.IsValid():
+                valid.append(path)
+        except Exception:
+            pass
+    return valid
+
+
+def get_current_selection_parent_paths() -> List[str]:
+    ctx = omni.usd.get_context()
+    stage = ctx.get_stage() if ctx else None
+    if stage is None or ctx is None:
+        return []
+
+    selected_paths = get_current_selection_paths()
+    if not selected_paths:
+        return []
+
+    parent_paths: List[str] = []
+    seen = set()
+
+    for path in selected_paths:
+        try:
+            prim = stage.GetPrimAtPath(path)
+            if not prim or not prim.IsValid():
+                continue
+
+            parent = prim.GetParent()
+            if not parent or not parent.IsValid():
+                continue
+
+            parent_path = str(parent.GetPath())
+            if not parent_path or parent_path == "/":
+                continue
+
+            if parent_path not in seen:
+                seen.add(parent_path)
+                parent_paths.append(parent_path)
+        except Exception:
+            pass
+
+    return parent_paths
 
 
 # ------------------------------
@@ -228,6 +295,7 @@ def resolve_occurrence_id(occurrence_id: str) -> Dict[str, Any]:
         "undo_hint": "Selection is non-destructive." if prim_paths else "",
     }
 
+
 # ------------------------------
 # Search
 # ------------------------------
@@ -246,10 +314,14 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     scored = []
     for item in items:
         item_tokens = set(item.get("tokens", []))
-        display = (item.get("display_name") or "").lower()
+
+        searchable_text = " ".join(
+            v for f in SEARCHABLE_TEXT_FIELDS
+            if (v := (item.get(f) or "").lower())
+        )
 
         overlap = len(q_tokens & item_tokens)
-        bonus = sum(1 for t in q_tokens if t in display)
+        bonus = sum(1 for t in q_tokens if t in searchable_text)
         score = overlap + bonus
 
         if score > 0:
@@ -261,16 +333,15 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     results = [
         {
             "prim_path": i["prim_path"],
-            "display_name": i.get("display_name"),
+            "score": s,
+            **{f: i.get(f) for f in SEARCHABLE_TEXT_FIELDS},
             "design_id": i.get("design_id"),
             "instance_id": i.get("instance_id"),
             "occurrence_id": i.get("occurrence_id"),
-            "score": s,
         }
         for s, i in top_scored
     ]
 
-    # --- group candidates to help the LLM ask better clarification questions ---
     grouped: Dict[str, Dict[str, Any]] = {}
 
     for s, item in top_scored:
@@ -323,29 +394,27 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
     candidate_groups.sort(key=lambda x: (-x["top_score"], -x["count"], x["label"]))
 
-    # --- simple ambiguity heuristic ---
     requires_clarification = False
     clarification_prompt = None
     recommended_action = "select_or_apply"
 
     if not results:
         recommended_action = "none"
+
     elif len(candidate_groups) > 1:
-        # top group vs second group confidence gap
         top_score = candidate_groups[0]["top_score"]
         second_score = candidate_groups[1]["top_score"]
-
-        # ambiguity if the scores are close and multiple groups have useful size
-        if second_score >= max(1, top_score - 1):
+        score_gap = top_score - second_score
+        if score_gap <= 1:
             requires_clarification = True
             recommended_action = "ask_clarification"
+            group_names = [g["label"] for g in candidate_groups[:5]]
             clarification_prompt = (
-                f"I found multiple plausible matches for '{query}'. "
-                f"Ask the user which group they mean before applying a scene operation."
+                f"Multiple distinct matches for '{query}': {', '.join(group_names)}. "
+                f"Ask the user which one they mean."
             )
 
-    # if too many flat results, encourage narrowing before strong scene ops
-    if len(results) > 12 and not requires_clarification:
+    if recommended_action == "select_or_apply" and len(results) > 15:
         recommended_action = "narrow_or_confirm"
 
     return {
@@ -364,9 +433,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 # Tool facade for ChatUSDModel
 # ------------------------------
 
-
 def set_camera_anim_enabled(enabled: bool) -> None:
     set_camera_animation_enabled(enabled)
+
 
 def get_camera_anim_enabled() -> bool:
     return get_camera_animation_enabled()
@@ -386,12 +455,19 @@ class CernOpsAPI:
             "cern.resolve.instance_id": self.resolve_instance_id,
             "cern.resolve.occurrence_id": self.resolve_occurrence_id,
             "cern.scene.select": self.scene_select,
+            "cern.selection.get_current": self.selection_get_current,
+            "cern.selection.get_parent_paths": self.selection_get_parent_paths,
             "cern.scene.ghost_except": self.scene_ghost_except,
             "cern.scene.hide_except": self.scene_hide_except,
+            "cern.scene.ghost_except_selected": self.scene_ghost_except_selected,
+            "cern.scene.hide_except_selected": self.scene_hide_except_selected,
+            "cern.scene.ghost_except_parent_of_selected": self.scene_ghost_except_parent_of_selected,
+            "cern.scene.hide_except_parent_of_selected": self.scene_hide_except_parent_of_selected,
             "cern.scene.reset_view": self.scene_reset_view,
             "cern.scene.undo": self.scene_undo,
             "cern.scene.redo": self.scene_redo,
             "cern.scene.focus_on": self.scene_focus_on,
+            "cern.scene.focus_selected": self.scene_focus_selected,
             "cern.search.text": self.scene_search_text,
             "cern.workset.save": self.workset_save,
             "cern.workset.list": self.workset_list,
@@ -525,6 +601,30 @@ class CernOpsAPI:
             {
                 "type": "function",
                 "function": {
+                    "name": "cern.selection.get_current",
+                    "description": (
+                        "Return the current viewport selection as real USD prim paths. "
+                        "Use when the user refers to 'the selected', 'current selection', "
+                        "'what I selected', or similar wording."
+                    ),
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.selection.get_parent_paths",
+                    "description": (
+                        "Return the parent prim paths of the current viewport selection. "
+                        "Use when the user refers to the parent assembly, containing assembly, "
+                        "or parent of what is currently selected."
+                    ),
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "cern.scene.ghost_except",
                     "description": (
                         "Focus on the target objects while suppressing surrounding non-target sibling subtrees. "
@@ -539,7 +639,11 @@ class CernOpsAPI:
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "keep_paths": {"type": "array", "items": {"type": "string"}, "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs."},
+                            "keep_paths": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs.",
+                            },
                             "ghost_opacity": {"type": "number", "default": 0.08},
                             "root_path": {"type": "string", "default": "/Root/World"},
                             "source_query": {"type": "string"},
@@ -565,11 +669,87 @@ class CernOpsAPI:
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "keep_paths": {"type": "array", "items": {"type": "string"}, "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs."},
+                            "keep_paths": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs.",
+                            },
                             "root_path": {"type": "string", "default": "/Root/World"},
                             "source_query": {"type": "string"},
                         },
                         "required": ["keep_paths"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.ghost_except_selected",
+                    "description": (
+                        "Focus on the current viewport selection while preserving context by ghosting everything else. "
+                        "Use when the user says 'ghost everything except the selected' or similar wording."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "ghost_opacity": {"type": "number", "default": 0.08},
+                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "source_query": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.hide_except_selected",
+                    "description": (
+                        "Hide everything except the current viewport selection. "
+                        "Use when the user says 'hide everything except the selected', 'show only the selected', "
+                        "or similar wording."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "source_query": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.ghost_except_parent_of_selected",
+                    "description": (
+                        "Ghost everything except the parent assemblies of the current selection. "
+                        "Use for requests like 'ghost everything except its parent assembly'."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "ghost_opacity": {"type": "number", "default": 0.08},
+                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "source_query": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.hide_except_parent_of_selected",
+                    "description": (
+                        "Hide everything except the parent assemblies of the current selection. "
+                        "Use for requests like 'hide everything except its parent assembly' or "
+                        "'show only the parent assembly of the selected object'."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "source_query": {"type": "string"},
+                        },
                     },
                 },
             },
@@ -629,6 +809,17 @@ class CernOpsAPI:
                         },
                         "required": ["prim_paths"],
                     },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cern.scene.focus_selected",
+                    "description": (
+                        "Frame the viewport camera on the current selection. "
+                        "Use when the user says 'zoom into the selected' or 'focus on what I selected'."
+                    ),
+                    "parameters": {"type": "object", "properties": {}},
                 },
             },
             {
@@ -716,8 +907,6 @@ class CernOpsAPI:
         raw = self.call(name, **(arguments or {}))
         return self._normalize_tool_result(name, raw)
 
-    # Tools that resolve IDs → prim_paths and expect a follow-up scene action.
-    # Their result is kept compact: no meta blob, just paths + next_step.
     _RESOLVER_TOOLS = frozenset({
         "cern.resolve.design_id",
         "cern.resolve.instance_id",
@@ -738,7 +927,6 @@ class CernOpsAPI:
         result = raw.get("result")
 
         if isinstance(result, dict):
-            # For resolver tools, expose prim_paths as affected_paths
             affected_paths = result.get("affected_paths")
             if affected_paths is None:
                 affected_paths = result.get("prim_paths", [])
@@ -754,9 +942,6 @@ class CernOpsAPI:
                 "can_select": bool(result.get("can_select", False)),
             }
 
-            # For resolver tools: add a compact next_step hint so the LLM does not
-            # need a reasoning round-trip to know it must call cern.scene.select.
-            # Keep count only — do NOT re-embed the full path list in meta.
             if name in self._RESOLVER_TOOLS:
                 count = len(affected_paths)
                 if count > 0 and not normalized["requires_clarification"]:
@@ -765,10 +950,8 @@ class CernOpsAPI:
                     )
                 elif count == 0:
                     normalized["next_step"] = "No paths found. Report to user."
-                # Drop meta entirely for resolvers — paths are already in affected_paths
                 return normalized
 
-            # For non-resolver tools, include lightweight meta (exclude redundant path lists)
             normalized["meta"] = {
                 k: v
                 for k, v in result.items()
@@ -843,6 +1026,135 @@ class CernOpsAPI:
             root_path=root_path,
             source_query=source_query,
         )
+
+    def selection_get_current(self) -> Dict[str, Any]:
+        prim_paths = get_current_selection_paths()
+        return {
+            "ok": True,
+            "count": len(prim_paths),
+            "prim_paths": prim_paths,
+            "affected_paths": prim_paths,
+            "selection_source": "viewport",
+            "can_select": len(prim_paths) > 0,
+            "recommended_action": "use_selected_paths" if prim_paths else "report_empty_selection",
+            "warnings": [] if prim_paths else ["No objects are currently selected."],
+            "undo_hint": "Selection lookup is non-destructive.",
+        }
+
+    def selection_get_parent_paths(self) -> Dict[str, Any]:
+        parent_paths = get_current_selection_parent_paths()
+        return {
+            "ok": True,
+            "count": len(parent_paths),
+            "prim_paths": parent_paths,
+            "affected_paths": parent_paths,
+            "selection_source": "selection_parent_paths",
+            "can_select": len(parent_paths) > 0,
+            "recommended_action": "use_parent_paths" if parent_paths else "report_empty_selection",
+            "warnings": [] if parent_paths else ["No parent assembly paths were found from the current selection."],
+            "undo_hint": "Parent path lookup is non-destructive.",
+        }
+
+    def scene_ghost_except_selected(
+        self,
+        ghost_opacity: float = 0.08,
+        root_path: str = "/Root/World",
+        source_query: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        prim_paths = get_current_selection_paths()
+        if not prim_paths:
+            return {
+                "ok": False,
+                "error": "No objects are currently selected.",
+                "affected_paths": [],
+                "warnings": ["No objects are currently selected."],
+                "undo_hint": "No changes were applied.",
+            }
+        return ghost_except(
+            keep_paths=prim_paths,
+            ghost_opacity=ghost_opacity,
+            root_path=root_path,
+            source_query=source_query,
+        )
+
+    def scene_hide_except_selected(
+        self,
+        root_path: str = "/Root/World",
+        source_query: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        prim_paths = get_current_selection_paths()
+        if not prim_paths:
+            return {
+                "ok": False,
+                "error": "No objects are currently selected.",
+                "affected_paths": [],
+                "warnings": ["No objects are currently selected."],
+                "undo_hint": "No changes were applied.",
+            }
+        return hide_except(
+            keep_paths=prim_paths,
+            root_path=root_path,
+            source_query=source_query,
+        )
+
+    def scene_ghost_except_parent_of_selected(
+        self,
+        ghost_opacity: float = 0.08,
+        root_path: str = "/Root/World",
+        source_query: Optional[str] = None,
+        prim_paths: Optional[List[str]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        parent_paths = get_current_selection_parent_paths()
+        if not parent_paths:
+            return {
+                "ok": False,
+                "error": "No parent assembly paths were found from the current selection.",
+                "affected_paths": [],
+                "warnings": ["No parent assembly paths were found from the current selection."],
+                "undo_hint": "No changes were applied.",
+            }
+        return ghost_except(
+            keep_paths=parent_paths,
+            ghost_opacity=ghost_opacity,
+            root_path=root_path,
+            source_query=source_query,
+        )
+
+
+    def scene_hide_except_parent_of_selected(
+        self,
+        root_path: str = "/Root/World",
+        source_query: Optional[str] = None,
+        prim_paths: Optional[List[str]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        parent_paths = get_current_selection_parent_paths()
+        if not parent_paths:
+            return {
+                "ok": False,
+                "error": "No parent assembly paths were found from the current selection.",
+                "affected_paths": [],
+                "warnings": ["No parent assembly paths were found from the current selection."],
+                "undo_hint": "No changes were applied.",
+            }
+        return hide_except(
+            keep_paths=parent_paths,
+            root_path=root_path,
+            source_query=source_query,
+        )
+
+    def scene_focus_selected(self) -> Dict[str, Any]:
+        prim_paths = get_current_selection_paths()
+        if not prim_paths:
+            return {
+                "ok": False,
+                "error": "No objects are currently selected.",
+                "affected_paths": [],
+                "warnings": ["No objects are currently selected."],
+                "undo_hint": "No changes were applied.",
+            }
+        return focus_on(prim_paths)
 
     def scene_reset_view(self) -> Dict[str, Any]:
         return reset_view()
