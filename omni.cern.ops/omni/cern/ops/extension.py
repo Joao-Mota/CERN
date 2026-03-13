@@ -2,11 +2,9 @@ import omni.ext
 import omni.usd
 import omni.kit.app
 import carb.settings
-
 from . import api as ops_api
 
 SETTINGS_PREFIX = "/omni/cern/ops"
-
 
 class OmniCernOpsExtension(omni.ext.IExt):
     def on_startup(self, ext_id: str):
@@ -33,8 +31,6 @@ class OmniCernOpsExtension(omni.ext.IExt):
         except Exception:
             pass
 
-        # If a stage is already open (file was open before extension loaded),
-        # the OPENED event already fired — handle catalog now.
         try:
             stage = omni.usd.get_context().get_stage()
             if stage is not None:
@@ -49,11 +45,8 @@ class OmniCernOpsExtension(omni.ext.IExt):
         except Exception as e:
             print(f"[omni.cern.ops] startup catalog check failed: {e}")
 
-        print("[omni.cern.ops] started")
-
     def on_shutdown(self):
         self._stage_sub = None
-        print("[omni.cern.ops] shutdown")
 
     def _is_event(self, event, name: str) -> bool:
         t = getattr(event, "type", None)
@@ -77,7 +70,6 @@ class OmniCernOpsExtension(omni.ext.IExt):
         t = getattr(event, "type", None)
         t_val = int(t) if t is not None else -1
 
-        # OPENED: clear cache and set flag to build once assets are loaded
         if self._is_event(event, "OPENED") or t_val == 6:
             ops_api.clear_catalog_cache()
             if bool(s.get(f"{SETTINGS_PREFIX}/catalog/enabled")):
@@ -86,7 +78,6 @@ class OmniCernOpsExtension(omni.ext.IExt):
                 ops_api.refresh_catalog_state(emit_event=True)
             return
 
-        # Assets loaded (type 12): now the stage is fully populated, safe to build
         if t_val == 12 and getattr(self, "_pending_catalog_build", False):
             self._pending_catalog_build = False
             if bool(s.get(f"{SETTINGS_PREFIX}/catalog/rebuild_on_stage_open")):
@@ -95,7 +86,6 @@ class OmniCernOpsExtension(omni.ext.IExt):
                     if st.get("loaded"):
                         print("[omni.cern.ops] Stage loaded: catalog already exists, loading...")
                     else:
-                        print("[omni.cern.ops] Stage loaded: no catalog found, building...")
                         ops_api.rebuild_catalog_for_stage()
                     ops_api.refresh_catalog_state(emit_event=True)
                 except Exception as e:

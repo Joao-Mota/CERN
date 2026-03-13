@@ -1,5 +1,3 @@
-# Reads/writes the catalog to disk (JSON)
-
 import json
 from typing import Any, Dict
 

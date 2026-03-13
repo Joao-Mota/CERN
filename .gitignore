@@ -9,3 +9,7 @@
 
 !omni.cern.chatusdmodel/
 !omni.cern.chatusdmodel/**
+
+__pycache__/
+**/__pycache__/
+*.pyc

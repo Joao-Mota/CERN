@@ -73,7 +73,7 @@ class CatalogWindow:
             self._redo_btn = ui.Button("", width=36, height=28, image_url=f"{_ICONS_DIR}/redo.svg", image_width=20, image_height=20, clicked_fn=self.on_redo, tooltip="Redo last view change")
             self._reset_view_btn = ui.Button("Reset View", width=100, clicked_fn=self.on_reset_view)
             ui.Label("Fly-to:", width=40, style={"color": 0xFF888888})
-            self._cam_anim_enabled = ops_api.get_camera_anim_enabled()
+            self._cam_anim_enabled = ops_api.get_camera_animation_enabled()
             self._cam_anim_btn = ui.Button(
                 "ON" if self._cam_anim_enabled else "OFF",
                 width=46, height=22,
@@ -256,7 +256,7 @@ class CatalogWindow:
 
     def on_cam_anim_toggle(self):
         self._cam_anim_enabled = not self._cam_anim_enabled
-        ops_api.set_camera_anim_enabled(self._cam_anim_enabled)
+        ops_api.set_camera_animation_enabled(self._cam_anim_enabled)
         self._cam_anim_btn.text = "ON" if self._cam_anim_enabled else "OFF"
         self._cam_anim_btn.set_style({
             "background_color": 0xFF4CAF50 if self._cam_anim_enabled else 0xFF555555,

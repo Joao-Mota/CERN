@@ -1,15 +1,12 @@
 from __future__ import annotations
-
 import os
 import hashlib
 from datetime import datetime
 from typing import Optional
-
 import carb.settings
 import carb.tokens
 
 SETTINGS_PREFIX = "/omni/cern/ops"
-
 
 def _safe_scene_name(name: str) -> str:
     out = []
@@ -19,7 +16,6 @@ def _safe_scene_name(name: str) -> str:
         else:
             out.append("_")
     return "".join(out).strip("_") or "stage"
-
 
 def is_writable_dir(path: str) -> bool:
     try:
@@ -31,7 +27,6 @@ def is_writable_dir(path: str) -> bool:
         return True
     except Exception:
         return False
-
 
 def stage_local_folder(stage) -> Optional[str]:
     if stage is None:
@@ -49,14 +44,12 @@ def stage_local_folder(stage) -> Optional[str]:
 
     return None
 
-
 def stage_hash(stage) -> str:
     if stage is None:
         return "no_stage"
     root = stage.GetRootLayer()
     ident = (root.identifier or "stage").encode("utf-8", errors="ignore")
     return hashlib.sha1(ident).hexdigest()[:12]
-
 
 def resolve_catalog_dir_for_stage(stage) -> str:
     s = carb.settings.get_settings()
@@ -87,12 +80,10 @@ def scene_base_name(stage) -> str:
     scene_name, _ext = os.path.splitext(base)
     return _safe_scene_name(scene_name or "stage")
 
-
 def current_catalog_path(stage) -> str:
     name = scene_base_name(stage)
     catalog_dir = resolve_catalog_dir_for_stage(stage)
     return os.path.join(catalog_dir, f"{name}.catalog.json")
-
 
 def snapshot_catalog_path(stage) -> str:
     name = scene_base_name(stage)
@@ -101,7 +92,6 @@ def snapshot_catalog_path(stage) -> str:
     snapshots_dir = os.path.join(catalog_dir, "snapshots")
     os.makedirs(snapshots_dir, exist_ok=True)
     return os.path.join(snapshots_dir, f"{name} ({ts}).catalog.json")
-
 
 def current_worksets_path(stage) -> str:
     name = scene_base_name(stage)
