@@ -24,11 +24,8 @@ from .worksets import (
     load_workset,
     delete_workset,
 )
-try:
-    from .catalog.builder import SEARCHABLE_TEXT_FIELDS
-except Exception:
-    SEARCHABLE_TEXT_FIELDS = ["display_name", "description_inst", "description_ref"]
 
+SEARCHABLE_TEXT_FIELDS = ["document_number", "definition", "cern_drawing_reference", "plm_id"]
 SETTINGS_PREFIX = "/omni/cern/ops"
 _CATALOG_CACHE: Dict[str, Any] = {"path": None, "data": None}
 
@@ -47,9 +44,7 @@ class CernOpsAPI:
             "cern.catalog.status": self.catalog_status,
             "cern.catalog.refresh": self.catalog_refresh,
             "cern.catalog.rebuild": self.catalog_rebuild,
-            "cern.resolve.design_id": self.resolve_design_id,
-            "cern.resolve.instance_id": self.resolve_instance_id,
-            "cern.resolve.occurrence_id": self.resolve_occurrence_id,
+            "cern.resolve.document_number": self.resolve_document_number,
             "cern.scene.select": self.scene_select,
             "cern.selection.get_current": self.selection_get_current,
             "cern.selection.get_parent_paths": self.selection_get_parent_paths,
@@ -110,45 +105,15 @@ class CernOpsAPI:
             {
                 "type": "function",
                 "function": {
-                    "name": "cern.resolve.design_id",
+                    "name": "cern.resolve.document_number",
                     "description": (
-                        "Resolve an exact design_id into matching USD prim paths. "
-                        "Use when the user provides a specific design identifier and wants the matching objects."
+                        "Resolve an exact document_number into matching USD prim paths. "
+                        "Use when the user provides a specific CERN document/item number and wants the matching objects."
                     ),
                     "parameters": {
                         "type": "object",
-                        "properties": {"design_id": {"type": "string"}},
-                        "required": ["design_id"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "cern.resolve.instance_id",
-                    "description": (
-                        "Resolve an exact instance_id into matching USD prim paths. "
-                        "Use when the user provides a specific instance identifier."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"instance_id": {"type": "string"}},
-                        "required": ["instance_id"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "cern.resolve.occurrence_id",
-                    "description": (
-                        "Resolve an exact occurrence_id into matching USD prim paths. "
-                        "Use when the user provides a specific occurrence identifier."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"occurrence_id": {"type": "string"}},
-                        "required": ["occurrence_id"],
+                        "properties": {"document_number": {"type": "string"}},
+                        "required": ["document_number"],
                     },
                 },
             },
@@ -225,8 +190,8 @@ class CernOpsAPI:
                         "'show only', 'isolate', 'hide everything else', 'only keep these visible', "
                         "or 'show just these'. "
                         "This is a stronger action than ghost_except. "
-                        "REQUIRED: keep_paths must be resolved USD prim path strings like '/Root/World/MyPrim'. "
-                        "If you only have a design_id/instance_id/occurrence_id, call cern.resolve.design_id first "
+                        "REQUIRED: keep_paths must be resolved USD prim path strings like '/MyPrim'. "
+                        "If you only have a document_number, call cern.resolve.document_number first to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
                         "to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
                     ),
                     "parameters": {
@@ -235,9 +200,9 @@ class CernOpsAPI:
                             "keep_paths": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Resolved USD prim paths e.g. ['/Root/World/Foo']. Not design IDs.",
+                                "description": "Resolved USD prim paths e.g. ['/Foo']. Not design IDs.",
                             },
-                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "root_path": {"type": "string"},
                             "source_query": {"type": "string"},
                         },
                         "required": ["keep_paths"],
@@ -256,7 +221,7 @@ class CernOpsAPI:
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "root_path": {"type": "string"},
                             "source_query": {"type": "string"},
                         },
                     },
@@ -274,7 +239,7 @@ class CernOpsAPI:
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "root_path": {"type": "string", "default": "/Root/World"},
+                            "root_path": {"type": "string"},
                             "source_query": {"type": "string"},
                         },
                     },
@@ -322,7 +287,7 @@ class CernOpsAPI:
                         "Frame the viewport camera smoothly on the given prim paths. "
                         "Use when the user says 'zoom to', 'focus on', 'look at', 'fly to', "
                         "'center on', or 'show me' a specific element. "
-                        "Call cern.resolve.design_id first if you only have a design_id. "
+                        "Call cern.resolve.document_number first if you only have a document_number. "
                         "Camera is released after framing so the user can move freely."
                     ),
                     "parameters": {
@@ -435,9 +400,7 @@ class CernOpsAPI:
         return self._normalize_tool_result(name, raw)
 
     _RESOLVER_TOOLS = frozenset({
-        "cern.resolve.design_id",
-        "cern.resolve.instance_id",
-        "cern.resolve.occurrence_id",
+        "cern.resolve.document_number",
     })
 
     def _normalize_tool_result(self, name: str, raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -515,14 +478,8 @@ class CernOpsAPI:
         return {"status": st, "has_catalog": bool(ops_state.get_state().catalog)}
 
     # resolvers
-    def resolve_design_id(self, design_id: str) -> Dict[str, Any]:
-        return resolve_design_id(design_id)
-
-    def resolve_instance_id(self, instance_id: str) -> Dict[str, Any]:
-        return resolve_instance_id(instance_id)
-
-    def resolve_occurrence_id(self, occurrence_id: str) -> Dict[str, Any]:
-        return resolve_occurrence_id(occurrence_id)
+    def resolve_document_number(self, document_number: str) -> Dict[str, Any]:
+        return resolve_document_number(document_number)
 
     # scene
     def scene_select(self, prim_paths: List[str], replace: bool = True) -> Dict[str, Any]:
@@ -531,7 +488,7 @@ class CernOpsAPI:
     def scene_hide_except(
         self,
         keep_paths: List[str],
-        root_path: str = "/Root/World",
+        root_path: str = None,
         source_query: Optional[str] = None,
     ) -> Dict[str, Any]:
         return hide_except(
@@ -570,7 +527,7 @@ class CernOpsAPI:
 
     def scene_hide_except_selected(
         self,
-        root_path: str = "/Root/World",
+        root_path: str = None,
         source_query: Optional[str] = None,
     ) -> Dict[str, Any]:
         prim_paths = get_current_selection_paths()
@@ -591,7 +548,7 @@ class CernOpsAPI:
 
     def scene_hide_except_parent_of_selected(
         self,
-        root_path: str = "/Root/World",
+        root_path: str = None,
         source_query: Optional[str] = None,
         prim_paths: Optional[List[str]] = None,
         **kwargs,
@@ -714,9 +671,8 @@ def get_current_selection_parent_paths() -> List[str]:
     return parent_paths
 
 
-# ------------------------------
+
 # Catalog API
-# ------------------------------
 
 def clear_catalog_cache() -> None:
     _CATALOG_CACHE.update({"path": None, "data": None})
@@ -768,9 +724,6 @@ def rebuild_catalog_for_stage(build_mode: Optional[str] = None) -> Dict[str, Any
     if enabled is False:
         raise RuntimeError("Catalog is disabled via settings.")
 
-    if build_mode is None:
-        build_mode = s.get(f"{SETTINGS_PREFIX}/catalog/build_mode") or "loaded_only"
-
     index_xforms_only = bool(s.get(f"{SETTINGS_PREFIX}/catalog/index_xforms_only"))
 
     catalog = build_catalog_from_stage(
@@ -816,28 +769,27 @@ def refresh_catalog_state(emit_event: bool = True) -> Dict[str, Any]:
     return st
 
 
-# ------------------------------
+
 # Resolver helpers
-# ------------------------------
 
-def resolve_design_id(design_id: str) -> Dict[str, Any]:
+def resolve_document_number(document_number: str) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
     if not cat:
         return {
             "ok": False,
             "error": "no_catalog",
-            "design_id": design_id,
+            "document_number": document_number,
             "count": 0,
             "prim_paths": [],
         }
 
-    idxs = cat.get("index", {}).get("by_design_id", {}).get(design_id, [])
+    idxs = cat.get("index", {}).get("by_document_number", {}).get(document_number, [])
     prim_paths = [cat["items"][i]["prim_path"] for i in idxs]
 
     return {
         "ok": True,
-        "resolver": "design_id",
-        "query_value": design_id,
+        "resolver": "document_number",
+        "query_value": document_number,
         "count": len(prim_paths),
         "prim_paths": prim_paths,
         "requires_clarification": False,
@@ -847,63 +799,8 @@ def resolve_design_id(design_id: str) -> Dict[str, Any]:
     }
 
 
-def resolve_instance_id(instance_id: str) -> Dict[str, Any]:
-    cat = load_catalog_for_stage()
-    if not cat:
-        return {
-            "ok": False,
-            "error": "no_catalog",
-            "instance_id": instance_id,
-            "count": 0,
-            "prim_paths": [],
-        }
 
-    idxs = cat.get("index", {}).get("by_instance_id", {}).get(instance_id, [])
-    prim_paths = [cat["items"][i]["prim_path"] for i in idxs]
-
-    return {
-        "ok": True,
-        "resolver": "instance_id",
-        "query_value": instance_id,
-        "count": len(prim_paths),
-        "prim_paths": prim_paths,
-        "requires_clarification": False,
-        "can_select": len(prim_paths) > 0,
-        "recommended_action": "select_resolved_paths" if prim_paths else "report_not_found",
-        "undo_hint": "Selection is non-destructive." if prim_paths else "",
-    }
-
-
-def resolve_occurrence_id(occurrence_id: str) -> Dict[str, Any]:
-    cat = load_catalog_for_stage()
-    if not cat:
-        return {
-            "ok": False,
-            "error": "no_catalog",
-            "occurrence_id": occurrence_id,
-            "count": 0,
-            "prim_paths": [],
-        }
-
-    idxs = cat.get("index", {}).get("by_occurrence_id", {}).get(occurrence_id, [])
-    prim_paths = [cat["items"][i]["prim_path"] for i in idxs]
-
-    return {
-        "ok": True,
-        "resolver": "occurrence_id",
-        "query_value": occurrence_id,
-        "count": len(prim_paths),
-        "prim_paths": prim_paths,
-        "requires_clarification": False,
-        "can_select": len(prim_paths) > 0,
-        "recommended_action": "select_resolved_paths" if prim_paths else "report_not_found",
-        "undo_hint": "Selection is non-destructive." if prim_paths else "",
-    }
-
-
-# ------------------------------
 # Search
-# ------------------------------
 
 def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
@@ -940,9 +837,7 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
             "prim_path": i["prim_path"],
             "score": s,
             **{f: i.get(f) for f in SEARCHABLE_TEXT_FIELDS},
-            "design_id": i.get("design_id"),
-            "instance_id": i.get("instance_id"),
-            "occurrence_id": i.get("occurrence_id"),
+            "parent_path": i.get("parent_path"),
         }
         for s, i in top_scored
     ]
@@ -951,10 +846,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
     for s, item in top_scored:
         label = (
-            item.get("display_name")
-            or item.get("design_id")
-            or item.get("instance_id")
-            or item.get("occurrence_id")
+            item.get("definition")
+            or item.get("document_number")
+            or item.get("plm_id")
             or "Unnamed"
         )
 
@@ -965,9 +859,8 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
                 "count": 0,
                 "top_score": s,
                 "prim_paths": [],
-                "design_ids": set(),
-                "instance_ids": set(),
-                "occurrence_ids": set(),
+                "document_numbers": set(),
+                "plm_ids": set(),
             },
         )
 
@@ -976,12 +869,10 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         if len(group["prim_paths"]) < 5:
             group["prim_paths"].append(item["prim_path"])
 
-        if item.get("design_id"):
-            group["design_ids"].add(item["design_id"])
-        if item.get("instance_id"):
-            group["instance_ids"].add(item["instance_id"])
-        if item.get("occurrence_id"):
-            group["occurrence_ids"].add(item["occurrence_id"])
+        if item.get("document_number"):
+            group["document_numbers"].add(item["document_number"])
+        if item.get("plm_id"):
+            group["plm_ids"].add(item["plm_id"])
 
     candidate_groups = []
     for g in grouped.values():
@@ -991,9 +882,8 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
                 "count": g["count"],
                 "top_score": g["top_score"],
                 "top_paths": g["prim_paths"],
-                "design_ids": sorted(g["design_ids"])[:5],
-                "instance_ids": sorted(g["instance_ids"])[:5],
-                "occurrence_ids": sorted(g["occurrence_ids"])[:5],
+                "document_numbers": sorted(g["document_numbers"])[:5],
+                "plm_ids": sorted(g["plm_ids"])[:5],
             }
         )
 

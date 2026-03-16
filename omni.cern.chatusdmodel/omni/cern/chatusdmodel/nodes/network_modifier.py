@@ -129,11 +129,7 @@ class CERNToolModifier(NetworkModifier):
             return False
 
         name = parsed.get("name", "")
-        if name not in (
-            "cern.resolve.design_id",
-            "cern.resolve.instance_id",
-            "cern.resolve.occurrence_id",
-        ):
+        if name not in ("cern.resolve.document_number"):
             return False
 
         args = parsed.get("arguments", {}) or {}
@@ -159,10 +155,7 @@ class CERNToolModifier(NetworkModifier):
         """Create a short deterministic user-facing reply after a select operation."""
         ok = select_result.get("ok", False)
         id_value = (
-            resolver_args.get("design_id")
-            or resolver_args.get("instance_id")
-            or resolver_args.get("occurrence_id")
-            or "the requested element"
+            resolver_args.get("document_number") or "the requested element"
         )
 
         if not ok:
@@ -289,11 +282,7 @@ class CERNToolModifier(NetworkModifier):
 
     def _maybe_seed_selection_for_relational_followup(self, network, name: str, result: dict):
         """Seed a selection in the ops backend when a resolver call implies a follow-up scope."""
-        if name not in (
-            "cern.resolve.design_id",
-            "cern.resolve.instance_id",
-            "cern.resolve.occurrence_id",
-        ):
+        if name != "cern.resolve.document_number":
             return
         if not self._ops:
             return
@@ -336,12 +325,8 @@ class CERNToolModifier(NetworkModifier):
                 fn_args = v.get("args", [])
                 id_key = None
 
-                if fn_name == "cern.resolve.design_id":
-                    id_key = "design_id"
-                elif fn_name == "cern.resolve.instance_id":
-                    id_key = "instance_id"
-                elif fn_name == "cern.resolve.occurrence_id":
-                    id_key = "occurrence_id"
+                if fn_name == "cern.resolve.document_number":
+                    id_key = "document_number"
 
                 if id_key and fn_args and self._ops and self._ops.can_handle(fn_name):
                     call_args = {id_key: fn_args[0]}
@@ -353,11 +338,7 @@ class CERNToolModifier(NetworkModifier):
 
             elif isinstance(v, str) and "cern.resolve." in v:
                 found = False
-                for fn_name, id_key in [
-                    ("cern.resolve.design_id", "design_id"),
-                    ("cern.resolve.instance_id", "instance_id"),
-                    ("cern.resolve.occurrence_id", "occurrence_id"),
-                ]:
+                for fn_name, id_key in [("cern.resolve.document_number", "document_number")]:
                     if fn_name not in v:
                         continue
 

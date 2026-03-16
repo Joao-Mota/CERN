@@ -9,8 +9,8 @@ from omni.cern.ops import state as ops_state
 
 _ICONS_DIR = str(Path(__file__).parent / "icons")
 
-class CatalogWindow:
-    def __init__(self, title="Catalog"):
+class ControlsWindow:
+    def __init__(self, title="Controls"):
         self._results = []
         self._worksets = []
 
@@ -176,29 +176,26 @@ class CatalogWindow:
     # Search
 
     def on_search(self):
-        catalog = ops_api.load_catalog_for_stage()
-        if not catalog:
-            self._status_label.text = "Catalog not loaded (missing/stale). Rebuild first."
-            self.set_results([])
-            return
-
         text = self.get_query_text()
         if not text:
             self.set_results([])
+            self._status_label.text = "Enter a search query."
             return
 
-        index = catalog.get("index", {})
-        items = catalog.get("items", [])
+        result = ops_api.search_text(text)
+        if not result.get("ok"):
+            self._status_label.text = f"Search failed: {result.get('error', 'unknown_error')}"
+            self.set_results([])
+            return
 
-        seen = set()
-        idxs = []
-        for key in ["by_design_id", "by_instance_id", "by_occurrence_id"]:
-            for i in index.get(key, {}).get(text, []):
-                if i not in seen:
-                    seen.add(i)
-                    idxs.append(i)
+        results = result.get("results", [])
+        total = result.get("total_hits", len(results))
+        self.set_results(results, total=total)
 
-        self.set_results([items[i] for i in idxs], total=len(idxs))
+        if results:
+            self._status_label.text = f"Found {total} result(s)."
+        else:
+            self._status_label.text = "No results found."
 
     def on_select_all(self):
         if self._results:
@@ -331,10 +328,8 @@ class CatalogWindow:
         if catalog:
             idx = catalog.get("index", {})
             items = catalog.get("items", [])
-            n_design = len(idx.get("by_design_id", {}))
-            n_inst = len(idx.get("by_instance_id", {}))
-            n_occ = len(idx.get("by_occurrence_id", {}))
-            self._counts_label.text = f"{len(items)} items  ·  {n_design} design  ·  {n_inst} instance  ·  {n_occ} occurrence"
+            n_docs = len(idx.get("by_document_number", {}))
+            self._counts_label.text = f"{len(items)} items  ·  {n_docs} document numbers"
         else:
             self._counts_label.text = ""
 
@@ -390,7 +385,7 @@ class CatalogWindow:
         self._results_stack.clear()
         with self._results_stack:
             for r in results:
-                disp = r.get("display_name") or "(no name)"
-                design_id = r.get("design_id") or ""
-                row_text = f"{disp}  —  {design_id}" if design_id else disp
+                disp = r.get("definition") or r.get("type") or "(no name)"
+                document_number = r.get("document_number") or ""
+                row_text = f"{disp}  —  {document_number}" if document_number else disp
                 ui.Button(row_text, height=28, clicked_fn=lambda rr=r: self.select_paths([rr["prim_path"]]))

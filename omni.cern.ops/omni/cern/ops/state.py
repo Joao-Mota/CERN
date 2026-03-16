@@ -15,7 +15,7 @@ Listener = Callable[[str, Dict[str, Any]], None]
 class ActiveViewState:
     mode: str = "none" 
     label: str = ""
-    root_path: str = "/Root/World"
+    root_path: Optional[str] = None
     focus_paths: List[str] = field(default_factory=list)
     affected_paths: List[str] = field(default_factory=list)
     source_query: Optional[str] = None
@@ -83,7 +83,7 @@ def active_view_from_dict(data: Optional[Dict[str, Any]]) -> ActiveViewState:
     return ActiveViewState(
         mode=data.get("mode", "none"),
         label=data.get("label", ""),
-        root_path=data.get("root_path", "/Root/World"),
+        root_path=data.get("root_path"),
         focus_paths=list(data.get("focus_paths", []) or []),
         affected_paths=list(data.get("affected_paths", []) or []),
         source_query=data.get("source_query"),

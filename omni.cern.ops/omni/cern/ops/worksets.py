@@ -56,7 +56,7 @@ def save_workset(
         "stage_id": stage.GetRootLayer().identifier,
         "mode": active_view.get("mode", "none"),
         "label": active_view.get("label", ""),
-        "root_path": active_view.get("root_path", "/Root/World"),
+        "root_path": active_view.get("root_path"),
         "focus_paths": list(active_view.get("focus_paths", []) or []),
         "affected_paths": list(active_view.get("affected_paths", []) or []),
         "source_query": source_query if source_query is not None else active_view.get("source_query"),
@@ -94,7 +94,7 @@ def load_workset(workset_id: str) -> Dict[str, Any]:
 
     mode = target.get("mode", "none")
     focus_paths = list(target.get("focus_paths", []) or [])
-    root_path = target.get("root_path", "/Root/World")
+    root_path = target.get("root_path")
     source_query = target.get("source_query")
 
     if mode == "hide_except":

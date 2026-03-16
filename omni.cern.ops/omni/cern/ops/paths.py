@@ -60,7 +60,7 @@ def resolve_catalog_dir_for_stage(stage) -> str:
     if mode == "next_to_stage":
         folder = stage_local_folder(stage)
         if folder:
-            local_dir = os.path.join(folder, ".cern_catalog")
+            local_dir = os.path.join(folder, "catalogs")
             if is_writable_dir(local_dir):
                 return local_dir
 
@@ -97,3 +97,25 @@ def current_worksets_path(stage) -> str:
     name = scene_base_name(stage)
     catalog_dir = resolve_catalog_dir_for_stage(stage)
     return os.path.join(catalog_dir, f"{name}.worksets.json")
+
+def get_default_root_path(stage) -> str | None:
+    if stage is None:
+        return None
+
+    candidates = []
+    for prim in stage.GetPseudoRoot().GetChildren():
+        if not prim.IsValid() or not prim.IsActive() or not prim.IsDefined():
+            continue
+        candidates.append(prim.GetPath().pathString)
+
+    if not candidates:
+        return None
+
+    if "/Root/World" in candidates:
+        return "/Root/World"
+    if "/World" in candidates:
+        return "/World"
+    if "/Root" in candidates:
+        return "/Root"
+
+    return candidates[0]

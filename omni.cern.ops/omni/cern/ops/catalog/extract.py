@@ -1,54 +1,35 @@
 from __future__ import annotations
 import re
-from typing import Optional, Tuple, Iterator
+from typing import Optional, Iterator
 from pxr import UsdGeom
 
-DEFINITION = "omni:hoops:metadata:Definition"              # human label
-DESCRIPTION_REF = "omni:hoops:metadata:DescriptionRef" 
-DESCRIPTION_INST = "omni:hoops:metadata:DescriptionInst"  
-INSTANCE_NAME = "omni:hoops:metadata:InstanceName"         # e.g. "ST1128906_01.7" or "ADD_C.2"
-PART_NUMBER = "omni:hoops:metadata:PartNumber"             # DesignID / PartNumber, e.g. "ST0124693_01"
-
-_dot_suffix_re = re.compile(r"^(?P<prefix>.+?)\.(?P<suffix>[^.]+)$")
-
-def extract_design_instance_ids(prim) -> Tuple[Optional[str], Optional[str]]:
-    design_id = clean(get_attr_str(prim, PART_NUMBER))
-    inst_raw = clean(get_attr_str(prim, INSTANCE_NAME))
-    return design_id, inst_raw
+# PLM metadata fields
+PLM_CLASSIFICATION  = "cern:plm:classification"
+PLM_DESCRIPTION     = "cern:plm:description"
+PLM_DRAWING_REF     = "cern:plm:drawing_reference"
+PLM_ID              = "cern:plm:id"
+PLM_ITEM_NUMBER     = "cern:plm:item_number"
+PLM_MATERIAL        = "cern:plm:material"
+PLM_REVISION        = "cern:plm:revision"
+PLM_STATE           = "cern:plm:state"
 
 
-def extract_display_name(prim) -> Optional[str]:
-    return clean(get_attr_str(prim, DEFINITION))
+def extract_plm_fields(prim) -> dict:
+    return {
+        "plm_classification": clean(get_attr_str(prim, PLM_CLASSIFICATION)),
+        "plm_description":    clean(get_attr_str(prim, PLM_DESCRIPTION)),
+        "plm_drawing_ref":    clean(get_attr_str(prim, PLM_DRAWING_REF)),
+        "plm_id":             clean(get_attr_str(prim, PLM_ID)),
+        "plm_item_number":    clean(get_attr_str(prim, PLM_ITEM_NUMBER)),
+        "plm_material":       clean(get_attr_str(prim, PLM_MATERIAL)),
+        "plm_revision":       clean(get_attr_str(prim, PLM_REVISION)),
+        "plm_state":          clean(get_attr_str(prim, PLM_STATE)),
+    }
 
-def extract_description_ref(prim) -> Optional[str]:
-    return clean(get_attr_str(prim, DESCRIPTION_REF))
-
-def extract_description_inst(prim) -> Optional[str]:
-    return clean(get_attr_str(prim, DESCRIPTION_INST))
-
-def extract_instance_name_raw(prim) -> Optional[str]:
-    return clean(get_attr_str(prim, INSTANCE_NAME))
 
 def extract_parent_scope(prim) -> str:
     parent = prim.GetParent()
     return str(parent.GetPath()) if parent else ""
-
-
-def parse_dot_suffix(value: Optional[str]) -> Optional[str]:
-    """ 'ST0632769_01.1' -> '1' """
-    if not value:
-        return None
-    m = _dot_suffix_re.match(value.strip())
-    return m.group("suffix") if m else None
-
-
-def matches_design_instance_name(design_id: Optional[str], instance_name: Optional[str]) -> Optional[str]:
-    if not design_id or not instance_name:
-        return None
-    m = _dot_suffix_re.match(instance_name.strip())
-    if not m:
-        return None
-    return m.group("suffix") if m.group("prefix") == design_id else None
 
 
 def get_attr_str(prim, name: str) -> Optional[str]:
@@ -71,12 +52,8 @@ _token_re = re.compile(r"[A-Za-z0-9]+")
 def tokenize(text: str):
     return [m.group(0).lower() for m in _token_re.finditer(text or "")]
 
+
 def iter_prims(stage, xforms_only: bool = True) -> Iterator:
-    """
-    Yield prims to index.
-    - xforms_only=True: only UsdGeom.Xformable prims (assemblies/components)
-    - xforms_only=False: include everything (you'll likely refine later)
-    """
     for prim in stage.Traverse():
         if not prim.IsActive() or not prim.IsDefined():
             continue

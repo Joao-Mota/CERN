@@ -231,7 +231,7 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         tool_usage = """
         Tool usage rules:
         - To find objects from natural language, use cern.search.text first.
-        - If exact IDs are given, prefer cern.resolve.design_id, cern.resolve.instance_id, or cern.resolve.occurrence_id.
+        - If an exact document number is given, prefer cern.resolve.document_number.
         - References such as "the selected", "current selection", "what I selected", and similar phrases refer to the current viewport selection.
         - When the user refers to the current selection, prefer cern.selection.get_current or the dedicated selected-scene tools.
         - Use cern.scene.hide_except_selected for requests like "hide everything except the selected" or "show only the selected".
@@ -266,7 +266,7 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         - Mention an undo hint only when directly useful.
         - For completed, unambiguous tool actions, reply briefly in plain language.
         - If a tool result shows the action is already complete, use one short sentence stating what was done and how many items when available.
-        Example: "Selected 192 instances of ST0356864_01."
+        Example: "Selected 192 objects matching document number ST0356864_01."
         - Do not describe internal tool calls, resolver steps, dispatching, argument names, or JSON fields.
         - For preview, ambiguity, or candidate-set responses, you may use two short sentences:
         one to state what was found, and one to ask for confirmation or narrowing.

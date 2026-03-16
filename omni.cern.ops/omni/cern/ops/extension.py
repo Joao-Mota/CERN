@@ -2,7 +2,8 @@ import omni.ext
 import omni.usd
 import omni.kit.app
 import carb.settings
-from . import api as ops_api
+from omni.cern.ops import api as ops_api
+from omni.cern.ops import scene
 
 SETTINGS_PREFIX = "/omni/cern/ops"
 
@@ -90,7 +91,8 @@ class OmniCernOpsExtension(omni.ext.IExt):
                     ops_api.refresh_catalog_state(emit_event=True)
                 except Exception as e:
                     print(f"[omni.cern.ops] catalog build failed: {e}")
-            return
+            
+            scene.auto_focus_on_load()
 
         elif self._is_event(event, "CLOSED") or t_val == 5:
             ops_api.clear_catalog_cache()
