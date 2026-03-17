@@ -24,31 +24,33 @@ def build_catalog_from_stage(
         plm = extract_plm_fields(prim)
         item_number = plm["plm_item_number"]
 
-        if not item_number:
-            skipped_no_ids += 1
-            continue
-
         prim_path = str(prim.GetPath())
         parent_path = extract_parent_scope(prim)
+
         description = plm["plm_description"] or prim.GetName()
+        prim_type_name = str(prim.GetTypeName()) if prim.GetTypeName() else None
 
         entry = {
-            "type": plm["plm_classification"],
-            "document_number": plm["plm_item_number"],
+            "type": plm["plm_classification"] or prim_type_name,
+            "document_number": item_number,
             "version": plm["plm_revision"],
-            "definition": plm["plm_description"],
+            "definition": plm["plm_description"] or prim.GetName(),
             "cern_drawing_reference": plm["plm_drawing_ref"],
             "state": plm["plm_state"],
             "material": plm["plm_material"],
-            "plm_id": plm["plm_id"],           
+            "plm_id": plm["plm_id"],
             "prim_path": prim_path,
             "parent_path": parent_path,
-            "tokens": tokenize(description)
+            "tokens": tokenize(description),
         }
 
         idx = len(items)
         items.append(entry)
-        by_document_number.setdefault(item_number, []).append(idx)
+
+        if item_number:
+            by_document_number.setdefault(item_number, []).append(idx)
+        else:
+            skipped_no_ids += 1
 
     root = stage.GetRootLayer()
     meta = {

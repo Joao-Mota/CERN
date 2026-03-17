@@ -230,8 +230,10 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
 
         tool_usage = """
         Tool usage rules:
-        - To find objects from natural language, use cern.search.text first.
-        - If an exact document number is given, prefer cern.resolve.document_number.
+        - For any user request that refers to objects by text, name, description, identifier, or natural language, use cern.resolve.targets first.
+        - If the query contains an identifier starting with ST or st, cern.resolve.targets will treat it as a document number.
+        - Otherwise cern.resolve.targets will perform semantic search over catalog and PLM fields.
+        - Only after resolution should scene tools be called with real USD prim paths.
         - References such as "the selected", "current selection", "what I selected", and similar phrases refer to the current viewport selection.
         - When the user refers to the current selection, prefer cern.selection.get_current or the dedicated selected-scene tools.
         - Use cern.scene.hide_except_selected for requests like "hide everything except the selected" or "show only the selected".
@@ -249,6 +251,9 @@ class CERNNetworkNode(USDCodeInteractiveNetworkNode):
         - Use cern.workset.list when the user asks what saved worksets exist.
         - Use cern.workset.load when the user wants to restore a saved workset.
         - Use cern.workset.delete only when the user explicitly asks to remove one.
+        - If the user mentions an exact identifier that starts with "ST" or "st" (for example ST0381019_01), treat it as a document number unless the user clearly says otherwise.
+        - For any identifier starting with "ST" or "st", call cern.resolve.document_number before any scene operation that requires prim paths.
+        - Never pass an ST*/st* identifier directly to scene tools such as cern.scene.hide_except, cern.scene.ghost_except, cern.scene.focus_on, or cern.scene.select unless it has already been resolved to real USD prim paths.
         """
 
         resolver_rule = """

@@ -129,7 +129,7 @@ class CERNToolModifier(NetworkModifier):
             return False
 
         name = parsed.get("name", "")
-        if name not in ("cern.resolve.document_number"):
+        if name not in ("cern.resolve.document_number", "cern.resolve.targets"):
             return False
 
         args = parsed.get("arguments", {}) or {}
@@ -282,7 +282,7 @@ class CERNToolModifier(NetworkModifier):
 
     def _maybe_seed_selection_for_relational_followup(self, network, name: str, result: dict):
         """Seed a selection in the ops backend when a resolver call implies a follow-up scope."""
-        if name != "cern.resolve.document_number":
+        if name not in ("cern.resolve.document_number", "cern.resolve.targets"):
             return
         if not self._ops:
             return
@@ -328,6 +328,9 @@ class CERNToolModifier(NetworkModifier):
                 if fn_name == "cern.resolve.document_number":
                     id_key = "document_number"
 
+                if fn_name == "cern.resolve.targets":
+                    id_key = "query"
+
                 if id_key and fn_args and self._ops and self._ops.can_handle(fn_name):
                     call_args = {id_key: fn_args[0]}
                     print(f"[CERNToolModifier] resolving nested dict arg {k}: {fn_name}({call_args})")
@@ -338,7 +341,7 @@ class CERNToolModifier(NetworkModifier):
 
             elif isinstance(v, str) and "cern.resolve." in v:
                 found = False
-                for fn_name, id_key in [("cern.resolve.document_number", "document_number")]:
+                for fn_name, id_key in [("cern.resolve.document_number", "document_number"), ("cern.resolve.targets", "query")]:
                     if fn_name not in v:
                         continue
 

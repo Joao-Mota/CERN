@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional, List
 import omni.usd
 import carb.settings
 import os
+import re
 from .catalog.builder import build_catalog_from_stage
 from .catalog.io import load_catalog_json, save_catalog_json
 from .catalog.extract import tokenize
@@ -41,6 +42,7 @@ class CernOpsAPI:
 
     def __init__(self):
         self._tools = {
+            "cern.resolve.targets": self.resolve_targets_tool,
             "cern.catalog.status": self.catalog_status,
             "cern.catalog.refresh": self.catalog_refresh,
             "cern.catalog.rebuild": self.catalog_rebuild,
@@ -120,6 +122,26 @@ class CernOpsAPI:
             {
                 "type": "function",
                 "function": {
+                    "name": "cern.resolve.targets",
+                    "description": (
+                        "Resolve a user-mentioned target expression into real USD prim paths. "
+                        "If the query contains an ST/st identifier, treat it as a document number. "
+                        "Otherwise perform semantic catalog/PLM search over names, descriptions, and tokens. "
+                        "Use this before any scene operation when the user refers to objects by text."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "max_results": {"type": "integer", "default": 50},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "cern.search.text",
                     "description": (
                         "Search the catalog by natural-language text and return ranked matching objects. "
@@ -192,7 +214,7 @@ class CernOpsAPI:
                         "This is a stronger action than ghost_except. "
                         "REQUIRED: keep_paths must be resolved USD prim path strings like '/MyPrim'. "
                         "If you only have a document_number, call cern.resolve.document_number first to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
-                        "to get prim paths, then pass those paths here. Never pass IDs or function descriptors."
+                        "If the user mentions an identifier starting with ST or st, interpret it as a document number and resolve it first. Never pass raw ST identifiers directly as keep_paths."
                     ),
                     "parameters": {
                         "type": "object",
@@ -287,7 +309,7 @@ class CernOpsAPI:
                         "Frame the viewport camera smoothly on the given prim paths. "
                         "Use when the user says 'zoom to', 'focus on', 'look at', 'fly to', "
                         "'center on', or 'show me' a specific element. "
-                        "Call cern.resolve.document_number first if you only have a document_number. "
+                        "Call cern.resolve.targets first if you only have text or an identifier rather than real USD prim paths."
                         "Camera is released after framing so the user can move freely."
                     ),
                     "parameters": {
@@ -401,6 +423,7 @@ class CernOpsAPI:
 
     _RESOLVER_TOOLS = frozenset({
         "cern.resolve.document_number",
+        "cern.resolve.targets",
     })
 
     def _normalize_tool_result(self, name: str, raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -480,6 +503,9 @@ class CernOpsAPI:
     # resolvers
     def resolve_document_number(self, document_number: str) -> Dict[str, Any]:
         return resolve_document_number(document_number)
+    
+    def resolve_targets_tool(self, query: str, max_results: int = 50) -> Dict[str, Any]:
+        return resolve_targets(query, max_results=max_results)
 
     # scene
     def scene_select(self, prim_paths: List[str], replace: bool = True) -> Dict[str, Any]:
@@ -487,10 +513,17 @@ class CernOpsAPI:
 
     def scene_hide_except(
         self,
-        keep_paths: List[str],
-        root_path: str = None,
+        keep_paths,
+        root_path: Optional[str] = None,
         source_query: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if isinstance(keep_paths, str):
+            keep_paths = [keep_paths]
+        elif keep_paths is None:
+            keep_paths = []
+
+        keep_paths = _coerce_keep_paths_to_real_prim_paths(keep_paths)
+
         return hide_except(
             keep_paths=keep_paths,
             root_path=root_path,
@@ -786,6 +819,10 @@ def resolve_document_number(document_number: str) -> Dict[str, Any]:
     idxs = cat.get("index", {}).get("by_document_number", {}).get(document_number, [])
     prim_paths = [cat["items"][i]["prim_path"] for i in idxs]
 
+    print("[resolve_document_number] input:", document_number)
+    print("[resolve_document_number] by_document_number keys sample:", list(cat.get("index", {}).get("by_document_number", {}).keys())[:10])
+    print("[resolve_document_number] matched idxs:", idxs)
+
     return {
         "ok": True,
         "resolver": "document_number",
@@ -798,9 +835,100 @@ def resolve_document_number(document_number: str) -> Dict[str, Any]:
         "undo_hint": "Selection is non-destructive." if prim_paths else "",
     }
 
+_ST_DOCUMENT_RE = re.compile(r"\bST\d[\w\-]*\b", re.IGNORECASE)
+
+def _coerce_keep_paths_to_real_prim_paths(keep_paths) -> List[str]:
+    if isinstance(keep_paths, str):
+        keep_paths = [keep_paths]
+    elif keep_paths is None:
+        keep_paths = []
+
+    resolved: List[str] = []
+
+    for value in keep_paths:
+        if not isinstance(value, str):
+            continue
+
+        candidate = value.strip().strip('"').strip("'")
+        if not candidate:
+            continue
+
+        if candidate.startswith("/"):
+            resolved.append(candidate)
+            continue
+
+        r = resolve_targets(candidate, max_results=50)
+        resolved.extend(r.get("affected_paths", []))
+
+    out = []
+    seen = set()
+    for p in resolved:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
+    query = (query or "").strip()
+    if not query:
+        return {
+            "ok": False,
+            "error": "empty_query",
+            "affected_paths": [],
+            "results": [],
+            "candidate_groups": [],
+            "requires_clarification": False,
+            "recommended_action": "none",
+        }
+
+    m = _ST_DOCUMENT_RE.search(query)
+    if m:
+        document_number = m.group(0)
+        r = resolve_document_number(document_number)
+        return {
+            "ok": r.get("ok", False),
+            "query": query,
+            "resolution_mode": "document_number",
+            "affected_paths": r.get("prim_paths", []),
+            "results": [],
+            "candidate_groups": [],
+            "requires_clarification": False,
+            "recommended_action": "select_or_apply" if r.get("prim_paths") else "none",
+            "warnings": [] if r.get("prim_paths") else [f"No matches found for document number {document_number}."],
+        }
+
+    r = search_text(query, max_results=max_results)
+    return {
+        "ok": r.get("ok", False),
+        "query": query,
+        "resolution_mode": "semantic_search",
+        "affected_paths": r.get("affected_paths", []),
+        "results": r.get("results", []),
+        "candidate_groups": r.get("candidate_groups", []),
+        "requires_clarification": r.get("requires_clarification", False),
+        "clarification_prompt": r.get("clarification_prompt"),
+        "recommended_action": r.get("recommended_action", "none"),
+        "warnings": [] if r.get("affected_paths") else [f"No matches found for '{query}'."],
+    }
+
 
 
 # Search
+
+def _prune_descendant_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    paths = [r["prim_path"] for r in results if r.get("prim_path")]
+    kept = []
+
+    for r in results:
+        p = r.get("prim_path")
+        if not p:
+            continue
+
+        is_descendant = any(other != p and p.startswith(other + "/") for other in paths)
+        if not is_descendant:
+            kept.append(r)
+
+    return kept
 
 def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
@@ -841,6 +969,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         }
         for s, i in top_scored
     ]
+
+    results = _prune_descendant_results(results)
+    affected_paths = [r["prim_path"] for r in results if r.get("prim_path")]
 
     grouped: Dict[str, Dict[str, Any]] = {}
 
@@ -912,13 +1043,17 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     if recommended_action == "select_or_apply" and len(results) > 15:
         recommended_action = "narrow_or_confirm"
 
+    results = _prune_descendant_results(results)
+    affected_paths = [r["prim_path"] for r in results if r.get("prim_path")]
+
     return {
         "ok": True,
         "query": query,
         "count": len(results),
         "results": results,
+        "affected_paths": affected_paths,
         "requires_clarification": requires_clarification,
         "clarification_prompt": clarification_prompt,
         "candidate_groups": candidate_groups[:8],
         "recommended_action": recommended_action,
-    }
+}

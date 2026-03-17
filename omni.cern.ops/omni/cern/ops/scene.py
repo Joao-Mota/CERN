@@ -197,7 +197,15 @@ def focus_on(prim_paths: List[str]) -> Dict[str, Any]:
             except Exception:
                 pass
 
-            target_pos = _compute_target_camera_pose(centroid, radius, current_rot)
+            pose = _capture_camera_pose(stage)
+            if not pose:
+                return
+
+            current_pos = Gf.Vec3d(*pose["translate"])
+            target_pos = _compute_target_camera_pose_no_rotation(stage, centroid, radius, current_pos)
+            if target_pos is None:
+                return
+
             await _animate_camera_to(stage, target_pos)
         except Exception:
             pass
@@ -560,16 +568,21 @@ def getCAMERA_ANIMATION_ENABLED() -> bool:
     return CAMERA_ANIMATION_ENABLED
 
 def _capture_camera_pose(stage) -> Optional[dict]:
-    """Capture current camera translate + rotateXYZ as a plain dict."""
+    """Capture current active camera translate + rotateXYZ as a plain dict."""
     try:
-        cam_prim = stage.GetPrimAtPath("/OmniverseKit_Persp")
+        viewport = omni.kit.viewport.utility.get_active_viewport()
+        cam_path = viewport.camera_path if viewport else "/OmniverseKit_Persp"
+
+        cam_prim = stage.GetPrimAtPath(cam_path)
         if not cam_prim or not cam_prim.IsValid():
             return None
+
         ops_list = {op.GetOpName(): op for op in UsdGeom.Xformable(cam_prim).GetOrderedXformOps()}
         t = ops_list.get("xformOp:translate")
         r = ops_list.get("xformOp:rotateXYZ")
         if t is None or r is None:
             return None
+
         tv = t.Get()
         rv = r.Get()
         return {"translate": [tv[0], tv[1], tv[2]], "rotateXYZ": [rv[0], rv[1], rv[2]]}
@@ -602,8 +615,16 @@ def _compute_prims_centroid_and_radius(stage, prim_paths: List[str]):
             if rng.IsEmpty():
                 continue
             combined = rng if combined is None else Gf.Range3d(
-                Gf.Vec3d(min(combined.GetMin()[i], rng.GetMin()[i]) for i in range(3)),
-                Gf.Vec3d(max(combined.GetMax()[i], rng.GetMax()[i]) for i in range(3)),
+                Gf.Vec3d(
+                    min(combined.GetMin()[0], rng.GetMin()[0]),
+                    min(combined.GetMin()[1], rng.GetMin()[1]),
+                    min(combined.GetMin()[2], rng.GetMin()[2]),
+                ),
+                Gf.Vec3d(
+                    max(combined.GetMax()[0], rng.GetMax()[0]),
+                    max(combined.GetMax()[1], rng.GetMax()[1]),
+                    max(combined.GetMax()[2], rng.GetMax()[2]),
+                ),
             )
         except Exception:
             continue
@@ -627,34 +648,84 @@ def _lerp_vec3(a, b, t):
         a[2] + (b[2] - a[2]) * t,
     )
 
-def _compute_target_camera_pose(centroid, radius, current_rot=None):
-    """
-    Compute camera position to frame centroid at 2.5x radius distance.
-    Preserves current camera rotation if provided.
-    """
-    distance = radius * 2.5
-
-    if current_rot is not None:
-        rot_x = math.radians(current_rot[0])
-        rot_y = math.radians(current_rot[1])
-    else:
-        rot_x = math.radians(-20.0)
-        rot_y = math.radians(30.0)
-
-    dx = distance * math.cos(rot_x) * math.sin(rot_y)
-    dy = -distance * math.sin(rot_x)
-    dz = distance * math.cos(rot_x) * math.cos(rot_y)
-
-    position = Gf.Vec3d(
-        centroid[0] + dx,
-        centroid[1] + dy,
-        centroid[2] + dz,
+def _lerp_angles(a: Gf.Vec3f, b: Gf.Vec3f, t: float) -> Gf.Vec3f:
+    """Interpolate euler angles, handling wrap-around on yaw."""
+    def _lerp_angle(a, b, t):
+        diff = (b - a + 180) % 360 - 180
+        return a + diff * t
+    return Gf.Vec3f(
+        float(a[0] + (b[0] - a[0]) * t),
+        float(_lerp_angle(a[1], b[1], t)),
+        float(a[2] + (b[2] - a[2]) * t),
     )
-    return position
+
+def _compute_target_camera_pose_no_rotation(stage, centroid, radius, current_pos):
+    viewport = omni.kit.viewport.utility.get_active_viewport()
+    cam_path = viewport.camera_path if viewport else "/OmniverseKit_Persp"
+    cam_prim = stage.GetPrimAtPath(cam_path)
+    if not cam_prim or not cam_prim.IsValid():
+        return None
+
+    xf = UsdGeom.Xformable(cam_prim)
+    world = xf.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+
+    cam_pos = Gf.Vec3d(world[3][0], world[3][1], world[3][2])
+
+    right = Gf.Vec3d(world[0][0], world[0][1], world[0][2]).GetNormalized()
+    up = Gf.Vec3d(world[1][0], world[1][1], world[1][2]).GetNormalized()
+    forward = Gf.Vec3d(-world[2][0], -world[2][1], -world[2][2]).GetNormalized()
+
+    to_center = centroid - cam_pos
+
+    offset_right = to_center * right
+    offset_up = to_center * up
+    offset_forward = to_center * forward
+
+    horiz_fov_deg = 60.0
+    aspect = 16.0 / 9.0
+
+    try:
+        if viewport:
+            res = getattr(viewport, "resolution", None)
+            if res and len(res) >= 2 and float(res[1]) > 0:
+                aspect = float(res[0]) / float(res[1])
+    except Exception:
+        pass
+
+    try:
+        cam = UsdGeom.Camera(cam_prim)
+        if cam:
+            focal = float(cam.GetFocalLengthAttr().Get() or 50.0)
+            horiz_ap = float(cam.GetHorizontalApertureAttr().Get() or 20.955)
+            horiz_fov_deg = math.degrees(2.0 * math.atan((horiz_ap * 0.5) / focal))
+    except Exception:
+        pass
+
+    horiz_fov = math.radians(max(1.0, horiz_fov_deg))
+    vert_fov = 2.0 * math.atan(math.tan(horiz_fov * 0.5) / max(aspect, 1e-6))
+    limiting_fov = min(horiz_fov, vert_fov)
+
+    fit_distance = (radius * 1.10) / max(math.tan(limiting_fov * 0.5), 1e-6)
+    
+    target_pos = (
+        cam_pos
+        + right * offset_right
+        + up * offset_up
+        + forward * (offset_forward - fit_distance)
+    )
+
+    return target_pos
 
 
-async def _animate_camera_to(stage, target_pos, frames: int = 40):
-    """Animate the camera position only, preserving current rotation."""
+def _look_at_rotation(cam_pos: Gf.Vec3d, target: Gf.Vec3d) -> Gf.Vec3f:
+    """Compute rotateXYZ angles so the camera at cam_pos looks at target."""
+    direction = (target - cam_pos).GetNormalized()
+    pitch = math.degrees(math.asin(-direction[1]))
+    yaw = math.degrees(math.atan2(direction[0], direction[2]))
+    return Gf.Vec3f(float(pitch), float(yaw), 0.0)
+
+
+async def _animate_camera_to(stage, target_pos, look_at=None, frames: int = 40):
     cam_prim = stage.GetPrimAtPath("/OmniverseKit_Persp")
     if not cam_prim or not cam_prim.IsValid():
         return
@@ -663,10 +734,14 @@ async def _animate_camera_to(stage, target_pos, frames: int = 40):
     ops_list = {op.GetOpName(): op for op in xf.GetOrderedXformOps()}
 
     translate_op = ops_list.get("xformOp:translate")
+    rotate_op = ops_list.get("xformOp:rotateXYZ")
     if translate_op is None:
         return
 
     start_pos = Gf.Vec3d(translate_op.Get())
+    start_rot = Gf.Vec3f(rotate_op.Get()) if rotate_op else None
+    target_rot = _look_at_rotation(target_pos, look_at) if (look_at is not None and rotate_op) else None
+
     session_layer = stage.GetSessionLayer()
 
     for i in range(1, frames + 1):
@@ -674,6 +749,9 @@ async def _animate_camera_to(stage, target_pos, frames: int = 40):
         new_pos = _lerp_vec3(start_pos, target_pos, t)
         with Usd.EditContext(stage, session_layer):
             translate_op.Set(new_pos)
+            if target_rot and start_rot and rotate_op:
+                new_rot = _lerp_angles(start_rot, target_rot, t)
+                rotate_op.Set(new_rot)
         await omni.kit.app.get_app().next_update_async()
 
 
@@ -686,17 +764,27 @@ def _auto_frame(prim_paths: List[str]) -> None:
             stage = get_stage()
             if stage is None:
                 return
+
             centroid, radius = _compute_prims_centroid_and_radius(stage, prim_paths)
             if centroid is None:
                 return
-            target_pos = _compute_target_camera_pose(centroid, radius)
+
+            pose = _capture_camera_pose(stage)
+            if not pose:
+                return
+
+            current_pos = Gf.Vec3d(*pose["translate"])
+            target_pos = _compute_target_camera_pose_no_rotation(stage, centroid, radius, current_pos)
+            if target_pos is None:
+                return
+
             await _animate_camera_to(stage, target_pos)
 
             st = ops_state.get_state()
             if st.undo_stack:
                 st.undo_stack[-1].camera_pose_after = _capture_camera_pose(stage)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[auto_frame] failed: {e}")
     asyncio.ensure_future(_run())
 
 def set_camera_animation_enabled(enabled: bool) -> None:
