@@ -26,7 +26,6 @@ class InfoWindow:
 
         with self._window.frame:
             with ui.VStack(spacing=4):
-                self._status_label = ui.Label("No selection", height=22)
                 ui.Separator(height=4)
 
                 self._scroll = ui.ScrollingFrame(
@@ -67,7 +66,6 @@ class InfoWindow:
             self._next_assembly_path = None
             self._selected_item = None
             self._assembly_item = None
-            self._status_label.text = "No selection"
             self._rebuild_content()
             return
 
@@ -83,11 +81,6 @@ class InfoWindow:
             self._assembly_item, _ = self._find_item_for_selected_path(self._context_assembly_path)
         else:
             self._assembly_item = None
-
-        if self._selected_item:
-            self._status_label.text = "Object information"
-        else:
-            self._status_label.text = "Object information (selection not found in catalog)"
 
         self._rebuild_content()
 

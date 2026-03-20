@@ -7,8 +7,8 @@
 !omni.cern.ops/
 !omni.cern.ops/**
 
-!omni.cern.chatusdmodel/
-!omni.cern.chatusdmodel/**
+!omni.cern.chat/
+!omni.cern.chat/**
 
 __pycache__/
 **/__pycache__/

@@ -1,22 +1,16 @@
 from __future__ import annotations
+
+import ast
 import json
 import re
 from datetime import datetime
+
 from lc_agent import NetworkModifier
 from lc_agent.runnable_network import RunnableNetwork
 from lc_agent.runnable_node import RunnableNode
-from langchain_core.messages import AIMessage
 
 
 class CERNToolModifier(NetworkModifier):
-    """
-    Handles tool call responses from the LLM:
-    - Executes real structured tool calls when available
-    - Falls back to parsing JSON-like function-call text when the model prints it
-    - Injects the result as a ToolMessage
-    - Continues the conversation so the LLM can answer naturally
-    """
-
     SELECT_KEYWORDS = {"select", "highlight", "pick", "choose", "mark"}
     SCENE_OP_KEYWORDS = {
         "hide",
@@ -78,112 +72,71 @@ class CERNToolModifier(NetworkModifier):
         self._short_circuit_fired = False
 
     async def on_post_invoke_async(self, network: RunnableNetwork, node: RunnableNode):
-        """Post-invoke hook for network nodes."""
         if not node.invoked:
             return
-        if not isinstance(node.outputs, AIMessage):
+        if not hasattr(node, "outputs") or node.outputs is None:
             return
-        if network.get_children(node):
+        if not hasattr(node.outputs, "content"):
             return
 
+        children = network.get_children(node)
+        if children:
+            print(f"[CERNToolModifier] node already has {len(children)} child(ren) - continuing anyway")
+
         if self._short_circuit_fired:
-            print("[CERNToolModifier] short-circuit lock active — suppressing further dispatch")
+            print("[CERNToolModifier] short-circuit lock active - suppressing further dispatch")
             return
 
         user_text = self._get_latest_user_text(network).strip().lower().rstrip(".")
         direct_tool = self.DIRECT_COMMANDS.get(user_text)
         if direct_tool and self._ops:
-            print(f"[CERNToolModifier] direct dispatch: {direct_tool}")
-            result = self._ops.dispatch(direct_tool, {})
+            tool_name, tool_args = direct_tool
+            print(f"[CERNToolModifier] direct dispatch: {tool_name}({tool_args})")
+            result = self._ops.dispatch(tool_name, tool_args)
             ok = result.get("ok", False)
             warnings = result.get("warnings") or []
 
             if not ok or warnings:
                 detail = "; ".join(warnings) if warnings else "unknown error"
-                reply = f"Couldn't complete: {detail}."
+                reply_text = f"Couldn't complete: {detail}."
             else:
-                reply = result.get("message") or "Done."
+                reply_text = result.get("message") or "Done."
 
             self._short_circuit_fired = True
-            node.outputs = AIMessage(content=reply)
-            node.invoked = True
+            self._set_node_reply(node, reply_text, network)
             return
 
-        print("[CERNToolModifier] outputs type:", type(node.outputs))
-        print("[CERNToolModifier] outputs content:", getattr(node.outputs, "content", None))
-        print("[CERNToolModifier] outputs tool_calls:", getattr(node.outputs, "tool_calls", None))
+        tool_calls = getattr(node.outputs, "tool_calls", None) or []
+        if tool_calls:
+            print(f"[CERNToolModifier] structured tool_calls detected: {tool_calls}")
+            self._process_structured_tool_call(network, node, tool_calls[0])
+            return
 
-        parsed = self._try_parse_tool_call_from_text(node.outputs.content)
+        parsed = self._try_parse_tool_call_from_text(getattr(node.outputs, "content", None))
         if parsed:
-            if self._try_inline_short_circuit_fallback(network, node, parsed):
-                return
             self._process_fallback_tool_call(network, node, parsed)
             return
 
         if self._maybe_handle_implicit_user_intent(network, node):
             return
 
-    def _try_inline_short_circuit_fallback(self, network, node, parsed) -> bool:
-        """Attempt an inline short-circuit when the model emitted a tool call as plain text."""
-        if not self._user_intent_is_select_only(network):
-            return False
+    def _set_node_reply(self, node: RunnableNode, reply_text: str, network: RunnableNetwork | None = None):
+        if hasattr(node.outputs, "content"):
+            node.outputs.content = reply_text
+        if hasattr(node.outputs, "tool_calls"):
+            node.outputs.tool_calls = []
+        if hasattr(node.outputs, "raw_content"):
+            node.outputs.raw_content = reply_text
+        if hasattr(node.outputs, "text"):
+            node.outputs.text = reply_text
 
-        name = parsed.get("name", "")
-        if name not in ("cern.resolve.document_number", "cern.resolve.targets"):
-            return False
-
-        args = parsed.get("arguments", {}) or {}
-        result = self._ops.dispatch(name, args)
-        affected_paths = result.get("affected_paths", [])
-        next_step = result.get("next_step", "")
-
-        if not next_step.startswith("Call cern.scene.select") or not affected_paths:
-            return False
-
-        self._short_circuit_fired = True
-        print(f"[CERNToolModifier] inline fallback short-circuit select for {len(affected_paths)} path(s)")
-        select_result = self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
-        selected_count = len(select_result.get("affected_paths") or [])
-        reply_text = self._make_select_reply(args, selected_count, select_result)
-        print(f"[CERNToolModifier] inline reply: {reply_text}")
-
-        node.outputs = AIMessage(content=reply_text)
+        print(f"[CERNToolModifier] rewritten content: {getattr(node.outputs, 'content', None)}")
         node.invoked = True
-        return True
 
-    def _make_select_reply(self, resolver_args: dict, selected_count: int, select_result: dict) -> str:
-        """Create a short deterministic user-facing reply after a select operation."""
-        ok = select_result.get("ok", False)
-        id_value = (
-            resolver_args.get("document_number") or "the requested element"
-        )
-
-        if not ok:
-            return f"I couldn't select {id_value} — the operation failed."
-        if selected_count == 0:
-            return f"No objects matching {id_value} were found in the scene."
-        if selected_count == 1:
-            return f"Selected 1 instance of {id_value}."
-        return f"Selected {selected_count} instances of {id_value}."
-
-    def _normalize_tool_content(self, result: dict) -> str:
-        """Serialize tool results to JSON for injection into the runnable network."""
-        try:
-            return json.dumps(result, ensure_ascii=False)
-        except Exception as e:
-            return json.dumps(
-                {
-                    "ok": False,
-                    "warnings": [f"tool_result_serialization_failed: {e}"],
-                    "affected_paths": [],
-                    "undo_hint": "No changes were applied.",
-                    "meta": {},
-                },
-                ensure_ascii=False,
-            )
+        if network is not None:
+            self._set_wrapper_reply(network, node, reply_text)
 
     def _get_latest_user_text(self, network) -> str:
-        """Return the most recent user-provided message text from the network history."""
         try:
             parents = network.parents or []
             for parent in reversed(parents):
@@ -216,7 +169,6 @@ class CERNToolModifier(NetworkModifier):
         return f"Saved Context {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
 
     def _maybe_handle_implicit_user_intent(self, network, node) -> bool:
-        """Handle implicit user intents not explicitly expressed as tool calls."""
         if not self._ops:
             return False
 
@@ -237,15 +189,13 @@ class CERNToolModifier(NetworkModifier):
                 workset_name = workset.get("name") or "the current context"
                 reply_text = f"Saved {workset_name} for later."
 
-            node.outputs = AIMessage(content=reply_text)
-            node.invoked = True
+            self._set_node_reply(node, reply_text, network)
             print(f"[CERNToolModifier] implicit workset-save reply: {reply_text}")
             return True
 
         return False
 
     def _rewrite_tool_call_for_context(self, network, name: str, args: dict):
-        """Rewrite tool names/arguments based on implicit user context."""
         required_arg = "prim_paths" if name == "cern.scene.focus_on" else "keep_paths"
         value = args.get(required_arg)
         has_paths = isinstance(value, list) and len(value) > 0
@@ -260,9 +210,7 @@ class CERNToolModifier(NetworkModifier):
 
             rewritten_name = self.PARENT_TOOL_REWRITES.get(name)
             if rewritten_name and not has_paths:
-                passthrough_args = {
-                    k: v for k, v in args.items() if k not in ("prim_paths", "keep_paths")
-                }
+                passthrough_args = {k: v for k, v in args.items() if k not in ("prim_paths", "keep_paths")}
                 print(f"[CERNToolModifier] rewriting {name} -> {rewritten_name} based on parent-assembly reference")
                 return rewritten_name, passthrough_args
 
@@ -272,16 +220,13 @@ class CERNToolModifier(NetworkModifier):
 
             rewritten_name = self.SELECTED_TOOL_REWRITES.get(name)
             if rewritten_name and not has_paths:
-                passthrough_args = {
-                    k: v for k, v in args.items() if k not in ("prim_paths", "keep_paths")
-                }
+                passthrough_args = {k: v for k, v in args.items() if k not in ("prim_paths", "keep_paths")}
                 print(f"[CERNToolModifier] rewriting {name} -> {rewritten_name} based on current-selection reference")
                 return rewritten_name, passthrough_args
 
         return name, args
 
     def _maybe_seed_selection_for_relational_followup(self, network, name: str, result: dict):
-        """Seed a selection in the ops backend when a resolver call implies a follow-up scope."""
         if name not in ("cern.resolve.document_number", "cern.resolve.targets"):
             return
         if not self._ops:
@@ -297,7 +242,6 @@ class CERNToolModifier(NetworkModifier):
         self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
 
     def _user_intent_is_select_only(self, network):
-        """Determine whether the user's intent is purely a selection operation."""
         try:
             parents = network.parents or []
             for parent in parents:
@@ -317,6 +261,18 @@ class CERNToolModifier(NetworkModifier):
             pass
         return True
 
+    def _make_select_reply(self, resolver_args: dict, selected_count: int, select_result: dict) -> str:
+        ok = select_result.get("ok", False)
+        id_value = resolver_args.get("document_number") or resolver_args.get("query") or "the requested element"
+
+        if not ok:
+            return f"I couldn't select {id_value} - the operation failed."
+        if selected_count == 0:
+            return f"No objects matching {id_value} were found in the scene."
+        if selected_count == 1:
+            return f"Selected 1 instance of {id_value}."
+        return f"Selected {selected_count} instances of {id_value}."
+
     def _resolve_nested_args(self, args):
         resolved = {}
         for k, v in args.items():
@@ -327,8 +283,7 @@ class CERNToolModifier(NetworkModifier):
 
                 if fn_name == "cern.resolve.document_number":
                     id_key = "document_number"
-
-                if fn_name == "cern.resolve.targets":
+                elif fn_name == "cern.resolve.targets":
                     id_key = "query"
 
                 if id_key and fn_args and self._ops and self._ops.can_handle(fn_name):
@@ -341,7 +296,10 @@ class CERNToolModifier(NetworkModifier):
 
             elif isinstance(v, str) and "cern.resolve." in v:
                 found = False
-                for fn_name, id_key in [("cern.resolve.document_number", "document_number"), ("cern.resolve.targets", "query")]:
+                for fn_name, id_key in [
+                    ("cern.resolve.document_number", "document_number"),
+                    ("cern.resolve.targets", "query"),
+                ]:
                     if fn_name not in v:
                         continue
 
@@ -370,9 +328,7 @@ class CERNToolModifier(NetworkModifier):
                     stripped = v.strip()
                     if stripped.startswith("[") and stripped.endswith("]"):
                         try:
-                            import ast as _ast
-
-                            parsed_list = _ast.literal_eval(stripped)
+                            parsed_list = ast.literal_eval(stripped)
                             if isinstance(parsed_list, list):
                                 resolved[k] = parsed_list
                                 continue
@@ -382,13 +338,91 @@ class CERNToolModifier(NetworkModifier):
                 resolved[k] = v
 
         return resolved
+    
+    def _extract_query_from_args(self, args: dict):
+        for key in ("query", "document_number", "source_query"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _process_result(self, network, node, name: str, args: dict, result: dict):
+        next_step = result.get("next_step", "")
+        affected_paths = result.get("affected_paths", [])
+
+        will_short_circuit = (
+            next_step.startswith("Call cern.scene.select")
+            and affected_paths
+            and self._ops
+            and self._user_intent_is_select_only(network)
+        )
+
+        self._short_circuit_fired = True
+
+        if will_short_circuit:
+            print(f"[CERNToolModifier] short-circuit select for {len(affected_paths)} path(s)")
+            select_result = self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
+            selected_count = len(select_result.get("affected_paths") or [])
+            reply_text = self._make_select_reply(args, selected_count, select_result)
+            self._set_node_reply(node, reply_text, network)
+            return
+
+        ok = result.get("ok", False)
+        meta = result.get("meta", {})
+        warnings = result.get("warnings", [])
+        affected = result.get("affected_paths", [])
+        touched = meta.get("touched_count") or len(affected)
+        error_text = "; ".join(warnings) if warnings else meta.get("error") or meta.get("reason") or "unknown error"
+
+        if result.get("requires_clarification"):
+            reply_text = result.get("clarification_text") or "I’m not sure which object you mean."
+        elif not ok or warnings:
+            reply_text = f"The operation could not be completed: {error_text}."
+        elif name == "cern.scene.hide_except":
+            target = args.get("source_query") or self._extract_query_from_args(args) or "the requested objects"
+            reply_text = f"Done - I selected and isolated {target}."
+        elif name == "cern.scene.ghost_except":
+            target = args.get("source_query") or self._extract_query_from_args(args) or "the requested objects"
+            reply_text = f"Done - I highlighted {target} and preserved the surrounding context."
+        elif name == "cern.scene.select":
+            if isinstance(touched, int) and touched > 0:
+                reply_text = f"Done - I selected {touched} object(s)."
+            else:
+                reply_text = "Done - selection updated."
+        elif isinstance(touched, int) and touched > 0:
+            reply_text = f"Done - visibility updated for {touched} object(s)."
+        elif affected:
+            reply_text = f"Done - applied to {len(affected)} object(s)."
+        else:
+            reply_text = "Done."
+
+        self._set_node_reply(node, reply_text, network)
+
+    def _process_structured_tool_call(self, network: RunnableNetwork, node: RunnableNode, tool_call: dict):
+        name = tool_call.get("name")
+        args = tool_call.get("args", {}) or {}
+
+        args = self._resolve_nested_args(args)
+        name, args = self._rewrite_tool_call_for_context(network, name, args)
+
+        print(f"[CERNToolModifier] structured dispatch: {name}({args})")
+
+        if self._ops and self._ops.can_handle(name):
+            result = self._ops.dispatch(name, args)
+            self._maybe_seed_selection_for_relational_followup(network, name, result)
+        else:
+            result = {
+                "ok": False,
+                "affected_paths": [],
+                "warnings": [f"Unknown tool: {name}"],
+                "meta": {"tool": name},
+            }
+
+        self._process_result(network, node, name, args, result)
 
     def _process_fallback_tool_call(self, network: RunnableNetwork, node: RunnableNode, parsed: dict):
-        from lc_agent.runnable_utils import RunnableToolNode
-
         name = parsed.get("name")
         args = parsed.get("arguments", {}) or {}
-        tool_call_id = f"fallback_{name}"
 
         args = self._resolve_nested_args(args)
         name, args = self._rewrite_tool_call_for_context(network, name, args)
@@ -403,70 +437,12 @@ class CERNToolModifier(NetworkModifier):
                 "ok": False,
                 "affected_paths": [],
                 "warnings": [f"Unknown tool: {name}"],
-                "undo_hint": "No changes were applied.",
                 "meta": {"tool": name},
             }
 
-        next_step = result.get("next_step", "")
-        affected_paths = result.get("affected_paths", [])
-        will_short_circuit = (
-            next_step.startswith("Call cern.scene.select")
-            and affected_paths
-            and self._ops
-            and self._user_intent_is_select_only(network)
-        )
-
-        if will_short_circuit:
-            compact_result = {
-                "ok": result.get("ok"),
-                "resolved_count": len(affected_paths),
-                "can_select": result.get("can_select"),
-                "action_taken": f"select already dispatched for {len(affected_paths)} path(s).",
-            }
-            content = self._normalize_tool_content(compact_result)
-        else:
-            content = self._normalize_tool_content(result)
-
-        with network:
-            tool_node = RunnableToolNode(content, tool_call_id, status="success")
-            node >> tool_node
-
-            if will_short_circuit:
-                self._short_circuit_fired = True
-                print(f"[CERNToolModifier] fallback short-circuit select for {len(affected_paths)} path(s)")
-                select_result = self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths})
-                selected_count = len(select_result.get("affected_paths") or [])
-                reply_text = self._make_select_reply(args, selected_count, select_result)
-                print(f"[CERNToolModifier] reply: {reply_text}")
-                node.outputs.content = reply_text
-                node.outputs.tool_calls = []
-            else:
-                self._short_circuit_fired = True
-                ok = result.get("ok", False)
-                meta = result.get("meta", {})
-                warnings = result.get("warnings", [])
-                affected = result.get("affected_paths", [])
-                touched = meta.get("touched_count") or len(affected)
-                error_text = "; ".join(warnings) if warnings else meta.get("error") or meta.get("reason") or "unknown error"
-
-                if not ok or warnings:
-                    reply_text = f"The operation could not be completed: {error_text}."
-                elif isinstance(touched, int) and touched > 0:
-                    reply_text = f"Done — visibility updated for {touched} object(s)."
-                elif affected:
-                    reply_text = f"Done — applied to {len(affected)} object(s)."
-                else:
-                    reply_text = "Done."
-
-                print(f"[CERNToolModifier] fallback non-select reply: {reply_text}")
-                node.outputs.content = reply_text
-                node.outputs.tool_calls = []
+        self._process_result(network, node, name, args, result)
 
     def _try_parse_tool_call_from_text(self, content):
-        """
-        Handles cases where the model prints something like:
-        {"type":"function","name":"cern.catalog.status","parameters":{...}}
-        """
         if not content:
             return None
 
@@ -477,6 +453,14 @@ class CERNToolModifier(NetworkModifier):
                 content = str(content)
 
         text = str(content).strip()
+
+        fence_match = re.search(r"```(?:\w+)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            text = fence_match.group(1).strip()
+
+        if text.startswith("TOOL_RESULT:"):
+            text = text[len("TOOL_RESULT:"):].strip()
+
         if "cern." not in text:
             return None
 
@@ -489,10 +473,14 @@ class CERNToolModifier(NetworkModifier):
         if obj is None:
             m = re.search(r"\{.*\}", text, re.DOTALL)
             if m:
+                block = m.group(0)
                 try:
-                    obj = json.loads(m.group(0))
+                    obj = json.loads(block)
                 except Exception:
-                    obj = None
+                    try:
+                        obj = ast.literal_eval(block)
+                    except Exception:
+                        obj = None
 
         if not isinstance(obj, dict):
             return None
@@ -515,3 +503,31 @@ class CERNToolModifier(NetworkModifier):
             "name": name,
             "arguments": clean_args,
         }
+    
+    def _set_wrapper_reply(self, network: RunnableNetwork, node: RunnableNode, reply_text: str):
+        try:
+            parents = network.get_parents(node) or []
+        except Exception:
+            parents = []
+
+        for parent in parents:
+            # Skip non-wrapper/internal parents if needed
+            if parent is None or not hasattr(parent, "outputs"):
+                continue
+
+            outputs = getattr(parent, "outputs", None)
+            if outputs is None:
+                continue
+
+            if hasattr(outputs, "content"):
+                outputs.content = reply_text
+            if hasattr(outputs, "tool_calls"):
+                outputs.tool_calls = []
+            if hasattr(outputs, "raw_content"):
+                outputs.raw_content = reply_text
+            if hasattr(outputs, "text"):
+                outputs.text = reply_text
+
+            parent.invoked = True
+            print(f"[CERNToolModifier] pushed final reply to parent wrapper: {reply_text}")
+            break

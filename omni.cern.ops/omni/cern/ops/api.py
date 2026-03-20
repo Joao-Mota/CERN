@@ -4,6 +4,7 @@ import omni.usd
 import carb.settings
 import os
 import re
+import difflib
 from .catalog.builder import build_catalog_from_stage
 from .catalog.io import load_catalog_json, save_catalog_json
 from .catalog.extract import tokenize
@@ -29,6 +30,8 @@ from .worksets import (
 SEARCHABLE_TEXT_FIELDS = ["document_number", "definition", "cern_drawing_reference", "plm_id"]
 SETTINGS_PREFIX = "/omni/cern/ops"
 _CATALOG_CACHE: Dict[str, Any] = {"path": None, "data": None}
+_SEARCH_INDEX_CACHE = {}
+_SEARCH_RESULT_CACHE = {}
 
 def get_stage():
     ctx = omni.usd.get_context()
@@ -915,6 +918,52 @@ def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
 
 # Search
 
+def _catalog_cache_key(cat: Dict[str, Any]) -> str:
+    items = cat.get("items", [])
+    return str(len(items))
+
+
+def _build_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
+    items = cat.get("items", [])
+
+    indexed_items = []
+    token_to_item_ids = {}
+
+    for idx, item in enumerate(items):
+        fields = [str(item.get(f) or "") for f in SEARCHABLE_TEXT_FIELDS]
+        searchable_text = _norm_text(" ".join(fields))
+
+        item_tokens = set(tokenize(searchable_text))
+        extra_tokens = set(item.get("tokens", []) or [])
+        item_tokens |= set(_norm_text(t) for t in extra_tokens if t)
+
+        indexed_item = {
+            "item": item,
+            "searchable_text": searchable_text,
+            "tokens": item_tokens,
+        }
+        indexed_items.append(indexed_item)
+
+        for tok in item_tokens:
+            token_to_item_ids.setdefault(tok, set()).add(idx)
+
+    return {
+        "items": indexed_items,
+        "token_to_item_ids": token_to_item_ids,
+    }
+
+
+def _get_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
+    key = _catalog_cache_key(cat)
+    cached = _SEARCH_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    idx = _build_search_index(cat)
+    _SEARCH_INDEX_CACHE.clear()
+    _SEARCH_INDEX_CACHE[key] = idx
+    return idx
+
 def _prune_descendant_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     paths = [r["prim_path"] for r in results if r.get("prim_path")]
     kept = []
@@ -930,31 +979,110 @@ def _prune_descendant_results(results: List[Dict[str, Any]]) -> List[Dict[str, A
 
     return kept
 
+def _norm_text(s: str) -> str:
+    return " ".join((s or "").lower().replace("-", " ").replace("_", " ").split())
+
+
+def _fuzzy_ratio(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, _norm_text(a), _norm_text(b)).ratio()
+
+
+def _best_token_similarity(query_tokens, item_tokens) -> float:
+    if not query_tokens or not item_tokens:
+        return 0.0
+
+    total = 0.0
+    for qt in query_tokens:
+        best = 0.0
+        for it in item_tokens:
+            sim = _fuzzy_ratio(qt, it)
+            if sim > best:
+                best = sim
+        total += best
+
+    return total / len(query_tokens)
+
+
+def _phrase_similarity(query: str, item: Dict[str, Any]) -> float:
+    fields = []
+    for f in SEARCHABLE_TEXT_FIELDS:
+        v = item.get(f)
+        if v:
+            fields.append(str(v))
+
+    if not fields:
+        return 0.0
+
+    q = _norm_text(query)
+    best = 0.0
+    for field in fields:
+        sim = _fuzzy_ratio(q, field)
+        if sim > best:
+            best = sim
+    return best
+
 def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
     if not cat:
         return {"ok": False, "error": "no_catalog", "results": []}
 
-    q_tokens = set(tokenize(query))
+    normalized_query = _norm_text(query)
+    q_tokens = set(tokenize(normalized_query))
     if not q_tokens:
         return {"ok": False, "error": "empty_query", "results": []}
 
-    items = cat.get("items", [])
+    catalog_key = _catalog_cache_key(cat)
+    cache_key = (catalog_key, normalized_query, max_results)
+    cached_result = _SEARCH_RESULT_CACHE.get(cache_key)
+    if cached_result is not None:
+        return cached_result
+
+    index = _get_search_index(cat)
+    indexed_items = index["items"]
+    token_to_item_ids = index["token_to_item_ids"]
+
+    candidate_ids = set()
+
+    # First pass: exact token hits from the inverted index
+    for qt in q_tokens:
+        ids = token_to_item_ids.get(qt)
+        if ids:
+            candidate_ids |= ids
+
+    # Second pass: fuzzy token lookup against index vocabulary if exact lookup failed
+    if not candidate_ids:
+        vocab = list(token_to_item_ids.keys())
+        for qt in q_tokens:
+            for tok in vocab:
+                if _fuzzy_ratio(qt, tok) >= 0.80:
+                    candidate_ids |= token_to_item_ids[tok]
+
+    # Final fallback: if query is very damaged, scan everything
+    if not candidate_ids:
+        candidate_ids = set(range(len(indexed_items)))
 
     scored = []
-    for item in items:
-        item_tokens = set(item.get("tokens", []))
-
-        searchable_text = " ".join(
-            v for f in SEARCHABLE_TEXT_FIELDS
-            if (v := (item.get(f) or "").lower())
-        )
+    for idx in candidate_ids:
+        entry = indexed_items[idx]
+        item = entry["item"]
+        item_tokens = entry["tokens"]
+        searchable_text = entry["searchable_text"]
 
         overlap = len(q_tokens & item_tokens)
-        bonus = sum(1 for t in q_tokens if t in searchable_text)
-        score = overlap + bonus
+        substring_bonus = sum(1 for t in q_tokens if t in searchable_text)
 
-        if score > 0:
+        fuzzy_token_score = _best_token_similarity(q_tokens, item_tokens)
+        phrase_score = _phrase_similarity(normalized_query, item)
+
+        # exact matches dominate; fuzzy helps recover typos
+        score = (
+            overlap * 3.0
+            + substring_bonus * 1.5
+            + fuzzy_token_score * 2.5
+            + phrase_score * 2.0
+        )
+
+        if score >= 1.8:
             scored.append((score, item))
 
     scored.sort(key=lambda x: -x[0])
@@ -997,7 +1125,8 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
         group["count"] += 1
         group["top_score"] = max(group["top_score"], s)
-        if len(group["prim_paths"]) < 5:
+
+        if len(group["prim_paths"]) < 5 and item.get("prim_path"):
             group["prim_paths"].append(item["prim_path"])
 
         if item.get("document_number"):
@@ -1022,31 +1151,46 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
     requires_clarification = False
     clarification_prompt = None
+    clarification_text = None
+    suggestion = None
     recommended_action = "select_or_apply"
 
     if not results:
         recommended_action = "none"
 
-    elif len(candidate_groups) > 1:
-        top_score = candidate_groups[0]["top_score"]
-        second_score = candidate_groups[1]["top_score"]
+    else:
+        top_score = candidate_groups[0]["top_score"] if candidate_groups else 0.0
+        second_score = candidate_groups[1]["top_score"] if len(candidate_groups) > 1 else 0.0
         score_gap = top_score - second_score
-        if score_gap <= 1:
+
+        top_label = candidate_groups[0]["label"] if candidate_groups else None
+        suggestion = top_label
+
+        # Multiple close groups: ask the user
+        if len(candidate_groups) > 1 and score_gap <= 1.2:
             requires_clarification = True
             recommended_action = "ask_clarification"
             group_names = [g["label"] for g in candidate_groups[:5]]
+            clarification_text = f"I’m not sure. Did you mean one of these: {', '.join(group_names)}?"
             clarification_prompt = (
                 f"Multiple distinct matches for '{query}': {', '.join(group_names)}. "
                 f"Ask the user which one they mean."
             )
 
+        # One best candidate, but still weak confidence
+        elif top_score < 4.5 and top_label:
+            requires_clarification = True
+            recommended_action = "ask_clarification"
+            clarification_text = f'Did you mean "{top_label}"?'
+            clarification_prompt = (
+                f"The query '{query}' weakly matches '{top_label}'. "
+                f"Ask the user to confirm before applying any action."
+            )
+
     if recommended_action == "select_or_apply" and len(results) > 15:
         recommended_action = "narrow_or_confirm"
 
-    results = _prune_descendant_results(results)
-    affected_paths = [r["prim_path"] for r in results if r.get("prim_path")]
-
-    return {
+    result = {
         "ok": True,
         "query": query,
         "count": len(results),
@@ -1054,6 +1198,14 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         "affected_paths": affected_paths,
         "requires_clarification": requires_clarification,
         "clarification_prompt": clarification_prompt,
+        "clarification_text": clarification_text,
         "candidate_groups": candidate_groups[:8],
         "recommended_action": recommended_action,
-}
+        "suggestion": suggestion,
+    }
+
+    if len(_SEARCH_RESULT_CACHE) > 200:
+        _SEARCH_RESULT_CACHE.clear()
+
+    _SEARCH_RESULT_CACHE[cache_key] = result
+    return result

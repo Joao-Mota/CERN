@@ -1,0 +1,20 @@
+[core]
+reloadable = true
+order = 0
+
+[package]
+version = "0.1.0"
+category = "Other"
+title = "CERN Chat"
+description = "CERN-specific ChatUSD fork for deterministic scene operations"
+authors = ["João Mota"]
+
+[dependencies]
+"omni.ai.chat_usd.bundle" = {}
+"omni.ai.langchain.core" = {}
+"omni.ai.langchain.widget.core" = {}
+"omni.ai.langchain.agent.usd_code" = {}
+"omni.cern.ops" = {}
+
+[[python.module]]
+name = "omni.cern.chat"
