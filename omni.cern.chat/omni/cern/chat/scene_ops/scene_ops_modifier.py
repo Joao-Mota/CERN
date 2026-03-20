@@ -4,6 +4,7 @@ import ast
 import json
 import re
 from datetime import datetime
+from unittest import result
 
 from lc_agent import NetworkModifier
 from lc_agent.runnable_network import RunnableNetwork
@@ -70,6 +71,7 @@ class CERNToolModifier(NetworkModifier):
         super().__init__()
         self._ops = ops_api
         self._short_circuit_fired = False
+        self._pending_resolution = None
 
     async def on_post_invoke_async(self, network: RunnableNetwork, node: RunnableNode):
         if not node.invoked:
@@ -85,6 +87,9 @@ class CERNToolModifier(NetworkModifier):
 
         if self._short_circuit_fired:
             print("[CERNToolModifier] short-circuit lock active - suppressing further dispatch")
+            return
+        
+        if self._maybe_handle_pending_followup(network, node):
             return
 
         user_text = self._get_latest_user_text(network).strip().lower().rstrip(".")
@@ -272,6 +277,23 @@ class CERNToolModifier(NetworkModifier):
         if selected_count == 1:
             return f"Selected 1 instance of {id_value}."
         return f"Selected {selected_count} instances of {id_value}."
+    
+    def _find_nested_resolver_result(self, args: dict):
+        for value in args.values():
+            if isinstance(value, dict) and value.get("__resolver_result__"):
+                return value
+        return None
+
+
+    def _materialize_resolved_paths(self, args: dict):
+        materialized = {}
+        for k, v in args.items():
+            if isinstance(v, dict) and v.get("__resolver_result__"):
+                sub_result = v.get("result", {})
+                materialized[k] = sub_result.get("affected_paths", [])
+            else:
+                materialized[k] = v
+        return materialized
 
     def _resolve_nested_args(self, args):
         resolved = {}
@@ -290,7 +312,14 @@ class CERNToolModifier(NetworkModifier):
                     call_args = {id_key: fn_args[0]}
                     print(f"[CERNToolModifier] resolving nested dict arg {k}: {fn_name}({call_args})")
                     sub_result = self._ops.dispatch(fn_name, call_args)
-                    resolved[k] = sub_result.get("affected_paths", [])
+
+                    # Keep the full resolver result, not just affected_paths
+                    resolved[k] = {
+                        "__resolver_result__": True,
+                        "function_name": fn_name,
+                        "call_args": call_args,
+                        "result": sub_result,
+                    }
                 else:
                     resolved[k] = v
 
@@ -316,7 +345,13 @@ class CERNToolModifier(NetworkModifier):
                         call_args = {id_key: id_val}
                         print(f"[CERNToolModifier] resolving nested string arg {k}: {fn_name}({call_args})")
                         sub_result = self._ops.dispatch(fn_name, call_args)
-                        resolved[k] = sub_result.get("affected_paths", [])
+
+                        resolved[k] = {
+                            "__resolver_result__": True,
+                            "function_name": fn_name,
+                            "call_args": call_args,
+                            "result": sub_result,
+                        }
                         found = True
                         break
 
@@ -340,13 +375,29 @@ class CERNToolModifier(NetworkModifier):
         return resolved
     
     def _extract_query_from_args(self, args: dict):
-        for key in ("query", "document_number", "source_query"):
+        for key in ("source_query", "query", "document_number"):
             value = args.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
         return None
 
+
+    def _build_narrowing_text(self, args: dict, result: dict) -> str:
+        query = self._extract_query_from_args(args) or result.get("query") or "that query"
+        hints = result.get("narrowing_hints") or []
+
+        base = (
+            f"I found many matches for '{query}'. "
+            f"Please be more specific, for example by type, sector, or parent assembly."
+        )
+
+        if hints:
+            return base + " " + " ".join(hints[:3]) + "."
+        return base
+
     def _process_result(self, network, node, name: str, args: dict, result: dict):
+
+        print("[CERNToolModifier] _process_result classification:", result.get("classification"), "clarification_text:", result.get("clarification_text"))
         next_step = result.get("next_step", "")
         affected_paths = result.get("affected_paths", [])
 
@@ -374,27 +425,62 @@ class CERNToolModifier(NetworkModifier):
         touched = meta.get("touched_count") or len(affected)
         error_text = "; ".join(warnings) if warnings else meta.get("error") or meta.get("reason") or "unknown error"
 
-        if result.get("requires_clarification"):
+        classification = result.get("classification")
+
+        if classification in ("broad", "ambiguous", "weak_match"):
+            self._store_pending_resolution(args, result)
+
+        if classification == "broad" or result.get("broad_query"):
+            reply_text = self._build_narrowing_text(args, result)
+
+        elif classification == "ambiguous":
+            reply_text = result.get("clarification_text") or "I found several plausible matches. Which one did you mean?"
+
+        elif classification == "weak_match":
+            reply_text = result.get("clarification_text") or "Did you mean a more specific object?"
+
+        elif result.get("requires_clarification"):
             reply_text = result.get("clarification_text") or "I’m not sure which object you mean."
+
         elif not ok or warnings:
             reply_text = f"The operation could not be completed: {error_text}."
+
         elif name == "cern.scene.hide_except":
-            target = args.get("source_query") or self._extract_query_from_args(args) or "the requested objects"
-            reply_text = f"Done - I selected and isolated {target}."
+            target = self._extract_query_from_args(args) or "the requested objects"
+            reply_text = f"Done — I selected and isolated {target}."
+
         elif name == "cern.scene.ghost_except":
-            target = args.get("source_query") or self._extract_query_from_args(args) or "the requested objects"
-            reply_text = f"Done - I highlighted {target} and preserved the surrounding context."
+            target = self._extract_query_from_args(args) or "the requested objects"
+            reply_text = f"Done — I highlighted {target} and preserved the surrounding context."
+
         elif name == "cern.scene.select":
-            if isinstance(touched, int) and touched > 0:
-                reply_text = f"Done - I selected {touched} object(s)."
+            target = self._extract_query_from_args(args)
+            if target:
+                reply_text = f"Done — I selected {target}."
+            elif isinstance(touched, int) and touched > 0:
+                reply_text = f"Done — I selected {touched} object(s)."
             else:
-                reply_text = "Done - selection updated."
+                reply_text = "Done — selection updated."
+
         elif isinstance(touched, int) and touched > 0:
-            reply_text = f"Done - visibility updated for {touched} object(s)."
+            reply_text = f"Done — visibility updated for {touched} object(s)."
+
         elif affected:
-            reply_text = f"Done - applied to {len(affected)} object(s)."
+            reply_text = f"Done — applied to {len(affected)} object(s)."
+
         else:
             reply_text = "Done."
+
+        process_summary = self._build_process_summary(name, args, result)
+
+        try:
+            node.metadata["process_summary"] = process_summary
+        except Exception:
+            pass
+
+        if classification == "clear" or classification is None:
+            if not result.get("requires_clarification"):
+                self._clear_pending_resolution()
 
         self._set_node_reply(node, reply_text, network)
 
@@ -403,6 +489,32 @@ class CERNToolModifier(NetworkModifier):
         args = tool_call.get("args", {}) or {}
 
         args = self._resolve_nested_args(args)
+
+        nested = self._find_nested_resolver_result(args)
+        if nested:
+            sub_result = nested.get("result", {})
+            classification = sub_result.get("classification")
+            requires_clarification = sub_result.get("requires_clarification", False)
+
+            print(
+                "[CERNToolModifier] nested resolver:",
+                {
+                    "function": nested.get("function_name"),
+                    "call_args": nested.get("call_args"),
+                    "classification": classification,
+                    "requires_clarification": requires_clarification,
+                    "clarification_text": sub_result.get("clarification_text"),
+                    "count": len(sub_result.get("affected_paths") or []),
+                }
+            )
+
+            # If resolver says not clear, do not execute the scene tool
+            if classification in ("broad", "ambiguous", "weak_match") or requires_clarification:
+                print(f"[CERNToolModifier] stopping execution due to resolver classification: {classification}")
+                self._process_result(network, node, nested.get("function_name"), nested.get("call_args", {}), sub_result)
+                return
+
+        args = self._materialize_resolved_paths(args)
         name, args = self._rewrite_tool_call_for_context(network, name, args)
 
         print(f"[CERNToolModifier] structured dispatch: {name}({args})")
@@ -425,6 +537,31 @@ class CERNToolModifier(NetworkModifier):
         args = parsed.get("arguments", {}) or {}
 
         args = self._resolve_nested_args(args)
+
+        nested = self._find_nested_resolver_result(args)
+        if nested:
+            sub_result = nested.get("result", {})
+            classification = sub_result.get("classification")
+            requires_clarification = sub_result.get("requires_clarification", False)
+
+            print(
+                "[CERNToolModifier] nested resolver:",
+                {
+                    "function": nested.get("function_name"),
+                    "call_args": nested.get("call_args"),
+                    "classification": classification,
+                    "requires_clarification": requires_clarification,
+                    "clarification_text": sub_result.get("clarification_text"),
+                    "count": len(sub_result.get("affected_paths") or []),
+                }
+            )
+
+            if classification in ("broad", "ambiguous", "weak_match") or requires_clarification:
+                print(f"[CERNToolModifier] stopping fallback execution due to resolver classification: {classification}")
+                self._process_result(network, node, nested.get("function_name"), nested.get("call_args", {}), sub_result)
+                return
+
+        args = self._materialize_resolved_paths(args)
         name, args = self._rewrite_tool_call_for_context(network, name, args)
 
         print(f"[CERNToolModifier] fallback dispatch: {name}({args})")
@@ -504,6 +641,107 @@ class CERNToolModifier(NetworkModifier):
             "arguments": clean_args,
         }
     
+    def _store_pending_resolution(self, args: dict, result: dict):
+        classification = result.get("classification")
+        if classification not in ("broad", "ambiguous", "weak_match"):
+            return
+
+        self._pending_resolution = {
+            "classification": classification,
+            "query": self._extract_query_from_args(args) or result.get("query"),
+            "affected_paths": result.get("affected_paths", []) or [],
+            "candidate_groups": result.get("candidate_groups", []) or [],
+            "results": result.get("results", []) or [],
+            "clarification_text": result.get("clarification_text"),
+            "narrowing_hints": result.get("narrowing_hints", []) or [],
+        }
+
+        print("[CERNToolModifier] stored pending resolution:", {
+            "classification": self._pending_resolution["classification"],
+            "query": self._pending_resolution["query"],
+            "count": len(self._pending_resolution["affected_paths"]),
+        })
+
+
+    def _clear_pending_resolution(self):
+        self._pending_resolution = None
+
+
+    def _match_pending_followup(self, user_text: str):
+        text = (user_text or "").strip().lower()
+
+        if not self._pending_resolution:
+            return None
+
+        select_all_phrases = {
+            "select all of them",
+            "select them",
+            "select all",
+            "all of them",
+            "all of those",
+            "those",
+            "them",
+        }
+
+        hide_all_phrases = {
+            "hide them",
+            "hide all of them",
+            "show only them",
+            "isolate them",
+            "show only those",
+            "isolate those",
+        }
+
+        if text in select_all_phrases:
+            return {
+                "tool_name": "cern.scene.select",
+                "tool_args": {"prim_paths": self._pending_resolution.get("affected_paths", [])},
+                "reply_text": f"Done — I selected all matches for '{self._pending_resolution.get('query') or 'the previous query'}'.",
+            }
+
+        if text in hide_all_phrases:
+            return {
+                "tool_name": "cern.scene.hide_except",
+                "tool_args": {
+                    "keep_paths": self._pending_resolution.get("affected_paths", []),
+                    "root_path": None,
+                    "source_query": self._pending_resolution.get("query"),
+                },
+                "reply_text": f"Done — I selected and isolated all matches for '{self._pending_resolution.get('query') or 'the previous query'}'.",
+            }
+
+        return None
+
+
+    def _maybe_handle_pending_followup(self, network, node) -> bool:
+        if not self._ops or not self._pending_resolution:
+            return False
+
+        user_text = self._get_latest_user_text(network)
+        followup = self._match_pending_followup(user_text)
+        if not followup:
+            return False
+
+        tool_name = followup["tool_name"]
+        tool_args = followup["tool_args"]
+
+        print(f"[CERNToolModifier] pending follow-up dispatch: {tool_name}({tool_args})")
+
+        result = self._ops.dispatch(tool_name, tool_args)
+        warnings = result.get("warnings") or []
+        ok = result.get("ok", False)
+
+        if not ok or warnings:
+            detail = "; ".join(warnings) if warnings else "unknown error"
+            reply_text = f"The operation could not be completed: {detail}."
+        else:
+            reply_text = followup["reply_text"]
+
+        self._short_circuit_fired = True
+        self._set_node_reply(node, reply_text, network)
+        self._clear_pending_resolution()
+        return True
+    
     def _set_wrapper_reply(self, network: RunnableNetwork, node: RunnableNode, reply_text: str):
         try:
             parents = network.get_parents(node) or []
@@ -531,3 +769,62 @@ class CERNToolModifier(NetworkModifier):
             parent.invoked = True
             print(f"[CERNToolModifier] pushed final reply to parent wrapper: {reply_text}")
             break
+
+    def _build_process_summary(self, name: str, args: dict, result: dict) -> str:
+        target = self._extract_query_from_args(args) or "requested objects"
+
+        classification = result.get("classification")
+
+        if classification == "broad":
+            query = self._extract_query_from_args(args) or result.get("query") or "that query"
+            count = len(result.get("affected_paths") or [])
+            return (
+                f"Resolved query: {query}\n"
+                f"Classification: broad\n"
+                f"Matched objects: {count}\n"
+                f"Action: stopped and asked user to narrow the query"
+            )
+
+        if classification == "ambiguous":
+            query = self._extract_query_from_args(args) or result.get("query") or "that query"
+            return (
+                f"Resolved query: {query}\n"
+                f"Classification: ambiguous\n"
+                f"Action: stopped and asked user to choose between plausible matches"
+            )
+
+        if classification == "weak_match":
+            query = self._extract_query_from_args(args) or result.get("query") or "that query"
+            return (
+                f"Resolved query: {query}\n"
+                f"Classification: weak match\n"
+                f"Action: stopped and asked user to confirm the intended target"
+            )
+
+        if name == "cern.scene.hide_except":
+            return (
+                f"Resolved target: {target}\n"
+                f"Applied action: select target set\n"
+                f"Applied action: hide everything else"
+            )
+
+        if name == "cern.scene.ghost_except":
+            return (
+                f"Resolved target: {target}\n"
+                f"Applied action: select target set\n"
+                f"Applied action: ghost everything else"
+            )
+
+        if name == "cern.scene.select":
+            affected = len(result.get('affected_paths') or [])
+            return (
+                f"Resolved target: {target}\n"
+                f"Applied action: select\n"
+                f"Affected objects: {affected}"
+            )
+
+        affected = len(result.get("affected_paths") or [])
+        return (
+            f"Tool: {name}\n"
+            f"Affected objects: {affected}"
+        )

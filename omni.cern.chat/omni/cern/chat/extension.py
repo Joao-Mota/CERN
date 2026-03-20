@@ -12,8 +12,8 @@ class Extension(omni.ext.IExt):
 
         register_chat_model()
 
-        from .scene_ops.cern_scene_ops_network_node import CERNSceneOpsNetworkNode
-        from .scene_ops.cern_scene_ops_node import CERNSceneOpsNode
+        from .scene_ops.scene_ops_network_node import CERNSceneOpsNetworkNode
+        from .scene_ops.scene_ops_node import CERNSceneOpsNode
 
         factory = get_node_factory()
 
@@ -36,8 +36,8 @@ class Extension(omni.ext.IExt):
         except Exception as e:
             print(f"[omni.cern.chat] unregister_chat_model failed: {e}")
 
-        from .scene_ops.cern_scene_ops_network_node import CERNSceneOpsNetworkNode
-        from .scene_ops.cern_scene_ops_node import CERNSceneOpsNode
+        from .scene_ops.scene_ops_network_node import CERNSceneOpsNetworkNode
+        from .scene_ops.scene_ops_node import CERNSceneOpsNode
 
         factory = get_node_factory()
 

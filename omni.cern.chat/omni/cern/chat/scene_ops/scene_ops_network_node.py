@@ -7,8 +7,8 @@ from langchain_core.tools import StructuredTool
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
-from .cern_scene_ops_modifier import CERNToolModifier
-from .cern_scene_ops_promote_last_node_modifier import CERNSceneOpsPromoteLastNodeModifier
+from .scene_ops_modifier import CERNToolModifier
+from .scene_ops_promote_last_node_modifier import CERNSceneOpsPromoteLastNodeModifier
 
 
 CERN_TOOL_MODEL = "meta/llama-3.3-70b-instruct"

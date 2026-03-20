@@ -459,6 +459,17 @@ class CernOpsAPI:
             }
 
             if name in self._RESOLVER_TOOLS:
+                normalized["query"] = result.get("query")
+                normalized["results"] = result.get("results", [])
+                normalized["candidate_groups"] = result.get("candidate_groups", [])
+                normalized["clarification_prompt"] = result.get("clarification_prompt")
+                normalized["clarification_text"] = result.get("clarification_text")
+                normalized["suggestion"] = result.get("suggestion")
+                normalized["classification"] = result.get("classification")
+                normalized["broad_query"] = bool(result.get("broad_query", False))
+                normalized["narrowing_hints"] = result.get("narrowing_hints", [])
+                normalized["resolution_mode"] = result.get("resolution_mode")
+
                 count = len(affected_paths)
                 if count > 0 and not normalized["requires_clarification"]:
                     normalized["next_step"] = (
@@ -466,6 +477,7 @@ class CernOpsAPI:
                     )
                 elif count == 0:
                     normalized["next_step"] = "No paths found. Report to user."
+
                 return normalized
 
             normalized["meta"] = {
@@ -901,6 +913,16 @@ def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
         }
 
     r = search_text(query, max_results=max_results)
+
+    print("[resolve_targets]", {
+        "query": query,
+        "classification": r.get("classification"),
+        "requires_clarification": r.get("requires_clarification"),
+        "clarification_text": r.get("clarification_text"),
+        "recommended_action": r.get("recommended_action"),
+        "count": len(r.get("affected_paths", [])),
+    })
+
     return {
         "ok": r.get("ok", False),
         "query": query,
@@ -910,6 +932,11 @@ def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
         "candidate_groups": r.get("candidate_groups", []),
         "requires_clarification": r.get("requires_clarification", False),
         "clarification_prompt": r.get("clarification_prompt"),
+        "clarification_text": r.get("clarification_text"),
+        "suggestion": r.get("suggestion"),
+        "classification": r.get("classification"),
+        "broad_query": r.get("broad_query", False),
+        "narrowing_hints": r.get("narrowing_hints", []),
         "recommended_action": r.get("recommended_action", "none"),
         "warnings": [] if r.get("affected_paths") else [f"No matches found for '{query}'."],
     }
@@ -1020,6 +1047,105 @@ def _phrase_similarity(query: str, item: Dict[str, Any]) -> float:
         if sim > best:
             best = sim
     return best
+
+def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]:
+    q = (query or "").strip()
+    hints = [
+        f'Specify a type for "{q}"',
+        f'Specify a sector or area for "{q}"',
+        f'Specify a parent assembly for "{q}"',
+    ]
+
+    labels = [g.get("label") for g in candidate_groups[:3] if g.get("label")]
+    for label in labels:
+        hints.append(f'Use a more specific name like "{label}"')
+
+    # remove duplicates while preserving order
+    out = []
+    seen = set()
+    for h in hints:
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out[:5]
+
+
+def _classify_search_result(
+    query: str,
+    candidate_groups: list[dict],
+    results: list[dict],
+) -> dict:
+    if not results:
+        return {
+            "classification": "none",
+            "requires_clarification": False,
+            "recommended_action": "none",
+            "clarification_text": None,
+            "suggestion": None,
+            "broad_query": False,
+            "narrowing_hints": [],
+        }
+
+    top_score = candidate_groups[0]["top_score"] if candidate_groups else 0.0
+    second_score = candidate_groups[1]["top_score"] if len(candidate_groups) > 1 else 0.0
+    score_gap = top_score - second_score
+    top_label = candidate_groups[0]["label"] if candidate_groups else None
+
+    total_results = len(results)
+    total_groups = len(candidate_groups)
+    top_group_count = candidate_groups[0]["count"] if candidate_groups else 0
+
+    # 1) broad first: too many matches is more important than weak top confidence
+    if total_results > 25 or top_group_count > 10 or total_groups > 6:
+        hints = _make_narrowing_hints(query, candidate_groups)
+        return {
+            "classification": "broad",
+            "requires_clarification": True,
+            "recommended_action": "narrow_or_confirm",
+            "clarification_text": (
+                f"I found many matches for '{query}'. "
+                f"Please be more specific, for example by type, sector, or parent assembly."
+            ),
+            "suggestion": top_label,
+            "broad_query": True,
+            "narrowing_hints": hints,
+        }
+
+    # 2) ambiguous
+    if len(candidate_groups) > 1 and score_gap <= 1.2:
+        group_names = [g["label"] for g in candidate_groups[:5]]
+        return {
+            "classification": "ambiguous",
+            "requires_clarification": True,
+            "recommended_action": "ask_clarification",
+            "clarification_text": f"I found several plausible matches for '{query}': {', '.join(group_names)}. Which one did you mean?",
+            "suggestion": top_label,
+            "broad_query": False,
+            "narrowing_hints": [],
+        }
+
+    # 3) weak match
+    if top_score < 4.5 and top_label:
+        return {
+            "classification": "weak_match",
+            "requires_clarification": True,
+            "recommended_action": "ask_clarification",
+            "clarification_text": f'Did you mean "{top_label}"?',
+            "suggestion": top_label,
+            "broad_query": False,
+            "narrowing_hints": [],
+        }
+
+    # 4) clear
+    return {
+        "classification": "clear",
+        "requires_clarification": False,
+        "recommended_action": "select_or_apply",
+        "clarification_text": None,
+        "suggestion": top_label,
+        "broad_query": False,
+        "narrowing_hints": [],
+    }
 
 def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
@@ -1149,46 +1275,48 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
     candidate_groups.sort(key=lambda x: (-x["top_score"], -x["count"], x["label"]))
 
-    requires_clarification = False
+    classification_info = _classify_search_result(query, candidate_groups, results)
+
+    classification = classification_info["classification"]
+    requires_clarification = classification_info["requires_clarification"]
+    recommended_action = classification_info["recommended_action"]
+    clarification_text = classification_info["clarification_text"]
+    suggestion = classification_info["suggestion"]
+    broad_query = classification_info["broad_query"]
+    narrowing_hints = classification_info["narrowing_hints"]
+
     clarification_prompt = None
-    clarification_text = None
-    suggestion = None
-    recommended_action = "select_or_apply"
-
-    if not results:
-        recommended_action = "none"
-
-    else:
-        top_score = candidate_groups[0]["top_score"] if candidate_groups else 0.0
-        second_score = candidate_groups[1]["top_score"] if len(candidate_groups) > 1 else 0.0
-        score_gap = top_score - second_score
-
-        top_label = candidate_groups[0]["label"] if candidate_groups else None
-        suggestion = top_label
-
-        # Multiple close groups: ask the user
-        if len(candidate_groups) > 1 and score_gap <= 1.2:
-            requires_clarification = True
-            recommended_action = "ask_clarification"
-            group_names = [g["label"] for g in candidate_groups[:5]]
-            clarification_text = f"I’m not sure. Did you mean one of these: {', '.join(group_names)}?"
-            clarification_prompt = (
-                f"Multiple distinct matches for '{query}': {', '.join(group_names)}. "
-                f"Ask the user which one they mean."
-            )
-
-        # One best candidate, but still weak confidence
-        elif top_score < 4.5 and top_label:
-            requires_clarification = True
-            recommended_action = "ask_clarification"
-            clarification_text = f'Did you mean "{top_label}"?'
-            clarification_prompt = (
-                f"The query '{query}' weakly matches '{top_label}'. "
-                f"Ask the user to confirm before applying any action."
-            )
+    if classification == "ambiguous":
+        group_names = [g["label"] for g in candidate_groups[:5]]
+        clarification_prompt = (
+            f"Multiple distinct matches for '{query}': {', '.join(group_names)}. "
+            f"Ask the user which one they mean."
+        )
+    elif classification == "weak_match" and suggestion:
+        clarification_prompt = (
+            f"The query '{query}' weakly matches '{suggestion}'. "
+            f"Ask the user to confirm before applying any action."
+        )
+    elif classification == "broad":
+        clarification_prompt = (
+            f"The query '{query}' is too broad and matches many results. "
+            f"Ask the user to narrow it by type, sector, or parent assembly."
+        )
 
     if recommended_action == "select_or_apply" and len(results) > 15:
         recommended_action = "narrow_or_confirm"
+        classification = "broad"
+        broad_query = True
+        if not clarification_text:
+            clarification_text = (
+                f"I found many matches for '{query}'. "
+                f"Please be more specific, for example by type, sector, or parent assembly."
+            )
+        if not clarification_prompt:
+            clarification_prompt = (
+                f"The query '{query}' is too broad and matches many results. "
+                f"Ask the user to narrow it by type, sector, or parent assembly."
+            )
 
     result = {
         "ok": True,
@@ -1202,6 +1330,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         "candidate_groups": candidate_groups[:8],
         "recommended_action": recommended_action,
         "suggestion": suggestion,
+        "classification": classification,
+        "broad_query": broad_query,
+        "narrowing_hints": narrowing_hints,
     }
 
     if len(_SEARCH_RESULT_CACHE) > 200:

@@ -1,5 +1,5 @@
 import omni.ui as ui
-from omni.ai.langchain.widget.core.agent_delegate import DefaultDelegate
+from ..widget.agent_delegate import DefaultDelegate
 from omni.ui import color as cl
 
 STYLE = {
