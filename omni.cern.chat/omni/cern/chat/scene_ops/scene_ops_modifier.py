@@ -9,6 +9,9 @@ from unittest import result
 from lc_agent import NetworkModifier
 from lc_agent.runnable_network import RunnableNetwork
 from lc_agent.runnable_node import RunnableNode
+from .intent_classifier import IntentClassifier, OperationType
+from .conversation_context import PendingResolution
+from .conversation_context import get_conversation_context
 
 
 class CERNToolModifier(NetworkModifier):
@@ -67,11 +70,16 @@ class CERNToolModifier(NetworkModifier):
         "reset view": ("cern.scene.reset_view", {}),
     }
 
-    def __init__(self, ops_api):
+    def __init__(self, ops_api, owner_node=None, llm=None):
         super().__init__()
         self._ops = ops_api
+        self._owner_node = owner_node
         self._short_circuit_fired = False
         self._pending_resolution = None
+        self._intent_classifier = IntentClassifier(llm) if llm else None
+
+        print(f"[CERNToolModifier.__init__] llm passed? {llm is not None}")
+        print(f"[CERNToolModifier.__init__] classifier created? {self._intent_classifier is not None}")
 
     async def on_post_invoke_async(self, network: RunnableNetwork, node: RunnableNode):
         if not node.invoked:
@@ -85,14 +93,18 @@ class CERNToolModifier(NetworkModifier):
         if children:
             print(f"[CERNToolModifier] node already has {len(children)} child(ren) - continuing anyway")
 
+        if self._maybe_handle_pending_followup(network, node):
+            return
+
         if self._short_circuit_fired:
             print("[CERNToolModifier] short-circuit lock active - suppressing further dispatch")
             return
         
-        if self._maybe_handle_pending_followup(network, node):
-            return
+        print(f"[pending-followup] pending={self._get_pending_resolution()}")
+        print(f"[pending-followup] short_circuit={self._short_circuit_fired}")
 
         user_text = self._get_latest_user_text(network).strip().lower().rstrip(".")
+
         direct_tool = self.DIRECT_COMMANDS.get(user_text)
         if direct_tool and self._ops:
             tool_name, tool_args = direct_tool
@@ -100,10 +112,15 @@ class CERNToolModifier(NetworkModifier):
             result = self._ops.dispatch(tool_name, tool_args)
             ok = result.get("ok", False)
             warnings = result.get("warnings") or []
+            meta = result.get("meta") or {}
 
             if not ok or warnings:
-                detail = "; ".join(warnings) if warnings else "unknown error"
-                reply_text = f"Couldn't complete: {detail}."
+                user_message = meta.get("user_message")
+                if user_message:
+                    reply_text = user_message
+                else:
+                    detail = "; ".join(warnings) if warnings else meta.get("error") or "unknown error"
+                    reply_text = f"Couldn't complete: {detail}."
             else:
                 reply_text = result.get("message") or "Done."
 
@@ -111,15 +128,13 @@ class CERNToolModifier(NetworkModifier):
             self._set_node_reply(node, reply_text, network)
             return
 
-        tool_calls = getattr(node.outputs, "tool_calls", None) or []
-        if tool_calls:
-            print(f"[CERNToolModifier] structured tool_calls detected: {tool_calls}")
-            self._process_structured_tool_call(network, node, tool_calls[0])
+        if self._maybe_handle_semantic_intent(network, node):
             return
 
-        parsed = self._try_parse_tool_call_from_text(getattr(node.outputs, "content", None))
-        if parsed:
-            self._process_fallback_tool_call(network, node, parsed)
+        tool_calls = getattr(node.outputs, "tool_calls", None) or []
+        if tool_calls:
+            print(f"[structured-tool-call] bypassing semantic path: {tool_calls}")
+            self._process_structured_tool_call(network, node, tool_calls[0])
             return
 
         if self._maybe_handle_implicit_user_intent(network, node):
@@ -154,6 +169,52 @@ class CERNToolModifier(NetworkModifier):
         except Exception:
             pass
         return ""
+    
+    def _looks_like_help_request(self, text: str) -> bool:
+        t = (text or "").strip().lower()
+        if not t:
+            return False
+
+        help_patterns = [
+            r"^help$",
+            r"^help me$",
+            r"^can you help(?: me)?$",
+            r"^i need help$",
+            r"^what can you do$",
+            r"^what do you do$",
+            r"^how can you help(?: me)?$",
+        ]
+        return any(re.match(pattern, t) for pattern in help_patterns)
+
+
+    def _should_block_scene_execution(self, text: str) -> bool:
+        t = (text or "").strip().lower()
+
+        if self._looks_like_help_request(t):
+            return True
+
+        # Optional: block very short vague prompts that contain no scene-op intent
+        if len(t.split()) <= 3:
+            has_scene_keyword = any(kw in t for kw in self.SCENE_OP_KEYWORDS)
+            has_select_keyword = any(kw in t for kw in self.SELECT_KEYWORDS)
+            has_direct_command = t in self.DIRECT_COMMANDS
+            if not has_scene_keyword and not has_select_keyword and not has_direct_command:
+                return True
+
+        return False
+
+
+    def _non_actionable_reply(self, text: str) -> str:
+        t = (text or "").strip().lower()
+
+        if self._looks_like_help_request(t):
+            return (
+                "I can help with scene actions like selecting objects, hiding or isolating parts, "
+                "ghosting context, focusing the view, and showing parent assemblies. "
+                "Try a more specific request."
+            )
+
+        return "Please try a more specific request."
 
     def _user_refers_to_current_selection(self, network) -> bool:
         text = self._get_latest_user_text(network).lower()
@@ -196,6 +257,104 @@ class CERNToolModifier(NetworkModifier):
 
             self._set_node_reply(node, reply_text, network)
             print(f"[CERNToolModifier] implicit workset-save reply: {reply_text}")
+            return True
+
+        return False
+    
+    def _execute_semantic_intent(self, network, node, intent) -> bool:
+        query = intent.target_description
+        if not query:
+            reply = intent.clarification_question or "What object or group do you want me to act on?"
+            self._short_circuit_fired = True
+            self._set_node_reply(node, reply, network)
+            return True
+
+        if intent.operation == OperationType.SELECT:
+            parsed = {
+                "name": "cern.scene.select",
+                "arguments": {
+                    "prim_paths": {
+                        "function_name": "cern.resolve.targets",
+                        "args": [query],
+                    }
+                },
+            }
+            self._process_fallback_tool_call(network, node, parsed)
+            return True
+
+        if intent.operation == OperationType.HIDE_EXCEPT:
+            parsed = {
+                "name": "cern.scene.hide_except",
+                "arguments": {
+                    "keep_paths": {
+                        "function_name": "cern.resolve.targets",
+                        "args": [query],
+                    },
+                    "source_query": query,
+                },
+            }
+            self._process_fallback_tool_call(network, node, parsed)
+            return True
+
+        if intent.operation == OperationType.GHOST_EXCEPT:
+            parsed = {
+                "name": "cern.scene.ghost_except",
+                "arguments": {
+                    "keep_paths": {
+                        "function_name": "cern.resolve.targets",
+                        "args": [query],
+                    },
+                    "source_query": query,
+                },
+            }
+            self._process_fallback_tool_call(network, node, parsed)
+            return True
+
+        if intent.operation == OperationType.FOCUS:
+            parsed = {
+                "name": "cern.scene.focus_on",
+                "arguments": {
+                    "prim_paths": {
+                        "function_name": "cern.resolve.targets",
+                        "args": [query],
+                    },
+                    "source_query": query,
+                },
+            }
+            self._process_fallback_tool_call(network, node, parsed)
+            return True
+
+        return False
+    
+    def _maybe_handle_semantic_intent(self, network, node) -> bool:
+        print(f"[semantic-intent] entered for: {self._get_latest_user_text(network)!r}")
+        if not self._intent_classifier or not self._ops:
+            return False
+
+        user_text = self._get_latest_user_text(network).strip()
+        if not user_text:
+            return False
+
+        if self._should_block_scene_execution(user_text):
+            return False
+
+        intent = self._intent_classifier.classify(user_text)
+
+        print(
+            f"[semantic-intent] text={user_text!r} "
+            f"op={intent.operation} conf={intent.confidence:.2f} "
+            f"target={intent.target_description!r}"
+        )
+
+        if intent.confidence >= 0.7:
+            print(f"[semantic-intent] executing via semantic path: {intent.operation}")
+            return self._execute_semantic_intent(network, node, intent)
+
+        if 0.4 <= intent.confidence < 0.7:
+            reply = intent.clarification_question or "Could you clarify what you want to do?"
+            self._short_circuit_fired = True
+            self._set_node_reply(node, reply, network)
+            print(f"[implicit-intent] fallback heuristic path for: {user_text!r}")
             return True
 
         return False
@@ -428,7 +587,7 @@ class CERNToolModifier(NetworkModifier):
         classification = result.get("classification")
 
         if classification in ("broad", "ambiguous", "weak_match"):
-            self._store_pending_resolution(args, result)
+            self._store_pending_resolution(name, args, result)
 
         if classification == "broad" or result.get("broad_query"):
             reply_text = self._build_narrowing_text(args, result)
@@ -440,33 +599,37 @@ class CERNToolModifier(NetworkModifier):
             reply_text = result.get("clarification_text") or "Did you mean a more specific object?"
 
         elif result.get("requires_clarification"):
-            reply_text = result.get("clarification_text") or "I’m not sure which object you mean."
+            reply_text = result.get("clarification_text") or "I'm not sure which object you mean."
 
         elif not ok or warnings:
-            reply_text = f"The operation could not be completed: {error_text}."
+            user_message = meta.get("user_message")
+            if user_message:
+                reply_text = user_message
+            else:
+                reply_text = f"The operation could not be completed: {error_text}."
 
         elif name == "cern.scene.hide_except":
             target = self._extract_query_from_args(args) or "the requested objects"
-            reply_text = f"Done — I selected and isolated {target}."
+            reply_text = f"Done - I selected and isolated {target}."
 
         elif name == "cern.scene.ghost_except":
             target = self._extract_query_from_args(args) or "the requested objects"
-            reply_text = f"Done — I highlighted {target} and preserved the surrounding context."
+            reply_text = f"Done - I highlighted {target} and preserved the surrounding context."
 
         elif name == "cern.scene.select":
             target = self._extract_query_from_args(args)
             if target:
-                reply_text = f"Done — I selected {target}."
+                reply_text = f"Done - I selected {target}."
             elif isinstance(touched, int) and touched > 0:
-                reply_text = f"Done — I selected {touched} object(s)."
+                reply_text = f"Done - I selected {touched} object(s)."
             else:
-                reply_text = "Done — selection updated."
+                reply_text = "Done - selection updated."
 
         elif isinstance(touched, int) and touched > 0:
-            reply_text = f"Done — visibility updated for {touched} object(s)."
+            reply_text = f"Done - visibility updated for {touched} object(s)."
 
         elif affected:
-            reply_text = f"Done — applied to {len(affected)} object(s)."
+            reply_text = f"Done - applied to {len(affected)} object(s)."
 
         else:
             reply_text = "Done."
@@ -641,46 +804,56 @@ class CERNToolModifier(NetworkModifier):
             "arguments": clean_args,
         }
     
-    def _store_pending_resolution(self, args: dict, result: dict):
-        classification = result.get("classification")
-        if classification not in ("broad", "ambiguous", "weak_match"):
-            return
+    def _store_pending_resolution(self, tool_name: str, args: dict, result: dict):
+        pending = PendingResolution(
+            classification=result.get("classification") or "",
+            query=result.get("query") or args.get("query") or args.get("source_query") or "",
+            affected_paths=result.get("affected_paths") or [],
+            candidate_groups=result.get("candidate_groups") or [],
+            results=result.get("results") or [],
+            clarification_text=result.get("clarification_text"),
+            narrowing_hints=result.get("narrowing_hints") or [],
+            requested_action=tool_name,
+        )
+        self._set_pending_resolution(pending)
 
-        self._pending_resolution = {
-            "classification": classification,
-            "query": self._extract_query_from_args(args) or result.get("query"),
-            "affected_paths": result.get("affected_paths", []) or [],
-            "candidate_groups": result.get("candidate_groups", []) or [],
-            "results": result.get("results", []) or [],
-            "clarification_text": result.get("clarification_text"),
-            "narrowing_hints": result.get("narrowing_hints", []) or [],
-        }
-
-        print("[CERNToolModifier] stored pending resolution:", {
-            "classification": self._pending_resolution["classification"],
-            "query": self._pending_resolution["query"],
-            "count": len(self._pending_resolution["affected_paths"]),
-        })
+        print(f"[STORE pending] owner_id={id(self._owner_node)}")
+        print(f"[STORE pending] value={pending}")
+        print(f"[STORE pending] node_state_after={getattr(self._owner_node, '_pending_resolution_state', None)}")
 
 
     def _clear_pending_resolution(self):
-        self._pending_resolution = None
+        self._set_pending_resolution(None)
+
+    def _get_pending_resolution(self):
+        return get_conversation_context().pending_resolution
+
+    def _set_pending_resolution(self, value):
+        get_conversation_context().pending_resolution = value
 
 
     def _match_pending_followup(self, user_text: str):
         text = (user_text or "").strip().lower()
+        pending = self._get_pending_resolution()
 
-        if not self._pending_resolution:
+        if not pending:
             return None
+
+        affected_paths = pending.affected_paths or []
+        query = pending.query or "the previous query"
+        requested_action = pending.requested_action or ""
+
+        confirm_all_phrases = {
+            "all of them",
+            "all of those",
+            "them",
+            "those",
+        }
 
         select_all_phrases = {
             "select all of them",
             "select them",
             "select all",
-            "all of them",
-            "all of those",
-            "those",
-            "them",
         }
 
         hide_all_phrases = {
@@ -692,29 +865,152 @@ class CERNToolModifier(NetworkModifier):
             "isolate those",
         }
 
+        ghost_all_phrases = {
+            "ghost them",
+            "ghost all of them",
+            "ghost those",
+            "ghost everything else",
+        }
+
+        focus_all_phrases = {
+            "focus on them",
+            "focus on all of them",
+            "focus on those",
+        }
+
+        # 1) Bare confirmation: apply the PREVIOUS requested action
+        if text in confirm_all_phrases:
+            if requested_action == "cern.scene.hide_except":
+                return {
+                    "tool_name": "cern.scene.hide_except",
+                    "tool_args": {
+                        "keep_paths": affected_paths,
+                        "root_path": None,
+                        "source_query": query,
+                    },
+                    "reply_text": f"Done - I isolated all matches for '{query}'.",
+                }
+
+            if requested_action == "cern.scene.ghost_except":
+                return {
+                    "tool_name": "cern.scene.ghost_except",
+                    "tool_args": {
+                        "keep_paths": affected_paths,
+                        "source_query": query,
+                    },
+                    "reply_text": f"Done - I ghosted the context around all matches for '{query}'.",
+                }
+
+            if requested_action == "cern.scene.focus_on":
+                return {
+                    "tool_name": "cern.scene.focus_on",
+                    "tool_args": {
+                        "prim_paths": affected_paths,
+                        "source_query": query,
+                    },
+                    "reply_text": f"Done - I focused on all matches for '{query}'.",
+                }
+
+            # default confirmation fallback
+            return {
+                "tool_name": "cern.scene.select",
+                "tool_args": {"prim_paths": affected_paths},
+                "reply_text": f"Done - I selected all matches for '{query}'.",
+            }
+
+        # 2) Explicit override phrases
         if text in select_all_phrases:
             return {
                 "tool_name": "cern.scene.select",
-                "tool_args": {"prim_paths": self._pending_resolution.get("affected_paths", [])},
-                "reply_text": f"Done — I selected all matches for '{self._pending_resolution.get('query') or 'the previous query'}'.",
+                "tool_args": {"prim_paths": affected_paths},
+                "reply_text": f"Done - I selected all matches for '{query}'.",
             }
 
         if text in hide_all_phrases:
             return {
                 "tool_name": "cern.scene.hide_except",
                 "tool_args": {
-                    "keep_paths": self._pending_resolution.get("affected_paths", []),
+                    "keep_paths": affected_paths,
                     "root_path": None,
-                    "source_query": self._pending_resolution.get("query"),
+                    "source_query": query,
                 },
-                "reply_text": f"Done — I selected and isolated all matches for '{self._pending_resolution.get('query') or 'the previous query'}'.",
+                "reply_text": f"Done - I isolated all matches for '{query}'.",
             }
+
+        if text in ghost_all_phrases:
+            return {
+                "tool_name": "cern.scene.ghost_except",
+                "tool_args": {
+                    "keep_paths": affected_paths,
+                    "source_query": query,
+                },
+                "reply_text": f"Done - I ghosted the context around all matches for '{query}'.",
+            }
+
+        if text in focus_all_phrases:
+            return {
+                "tool_name": "cern.scene.focus_on",
+                "tool_args": {
+                    "prim_paths": affected_paths,
+                    "source_query": query,
+                },
+                "reply_text": f"Done - I focused on all matches for '{query}'.",
+            }
+
+        # 3) Candidate-group follow-up
+        candidate_groups = pending.candidate_groups or []
+        for group in candidate_groups:
+            group_name = str(group.get("label") or group.get("group_name") or "").strip()
+            group_paths = group.get("top_paths") or group.get("prim_paths") or []
+
+            if not group_name or not group_paths:
+                continue
+
+            if text == group_name.lower():
+                if requested_action == "cern.scene.hide_except":
+                    return {
+                        "tool_name": "cern.scene.hide_except",
+                        "tool_args": {
+                            "keep_paths": group_paths,
+                            "root_path": None,
+                            "source_query": group_name,
+                        },
+                        "reply_text": f"Done - I isolated {group_name}.",
+                    }
+
+                if requested_action == "cern.scene.ghost_except":
+                    return {
+                        "tool_name": "cern.scene.ghost_except",
+                        "tool_args": {
+                            "keep_paths": group_paths,
+                            "source_query": group_name,
+                        },
+                        "reply_text": f"Done - I ghosted the context around {group_name}.",
+                    }
+
+                if requested_action == "cern.scene.focus_on":
+                    return {
+                        "tool_name": "cern.scene.focus_on",
+                        "tool_args": {
+                            "prim_paths": group_paths,
+                            "source_query": group_name,
+                        },
+                        "reply_text": f"Done - I focused on {group_name}.",
+                    }
+
+                return {
+                    "tool_name": "cern.scene.select",
+                    "tool_args": {"prim_paths": group_paths},
+                    "reply_text": f"Done - I selected {group_name}.",
+                }
 
         return None
 
 
     def _maybe_handle_pending_followup(self, network, node) -> bool:
-        if not self._ops or not self._pending_resolution:
+        pending = self._get_pending_resolution()
+
+        if not self._ops or not pending:
             return False
 
         user_text = self._get_latest_user_text(network)
@@ -730,16 +1026,35 @@ class CERNToolModifier(NetworkModifier):
         result = self._ops.dispatch(tool_name, tool_args)
         warnings = result.get("warnings") or []
         ok = result.get("ok", False)
+        meta = result.get("meta") or {}
 
         if not ok or warnings:
-            detail = "; ".join(warnings) if warnings else "unknown error"
-            reply_text = f"The operation could not be completed: {detail}."
+            user_message = meta.get("user_message")
+            if user_message:
+                reply_text = user_message
+            else:
+                detail = "; ".join(warnings) if warnings else meta.get("error") or "unknown error"
+                reply_text = f"The operation could not be completed: {detail}."
         else:
             reply_text = followup["reply_text"]
 
+            # successful confirmation/override -> clear pending clarification state
+            self._set_pending_resolution(None)
+
+            # optional: persist last action / selection in conversation context
+            if self._owner_node is not None:
+                ctx = self._owner_node.get_conversation_context()
+                ctx.last_action = tool_name
+
+                if tool_name == "cern.scene.select":
+                    ctx.last_selection_paths = tool_args.get("prim_paths", []) or []
+                elif tool_name in ("cern.scene.hide_except", "cern.scene.ghost_except"):
+                    ctx.last_selection_paths = tool_args.get("keep_paths", []) or []
+                elif tool_name == "cern.scene.focus_on":
+                    ctx.last_selection_paths = tool_args.get("prim_paths", []) or []
+
         self._short_circuit_fired = True
         self._set_node_reply(node, reply_text, network)
-        self._clear_pending_resolution()
         return True
     
     def _set_wrapper_reply(self, network: RunnableNetwork, node: RunnableNode, reply_text: str):

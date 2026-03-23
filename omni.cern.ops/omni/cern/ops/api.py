@@ -1,10 +1,11 @@
 from __future__ import annotations
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple
 import omni.usd
 import carb.settings
 import os
 import re
 import difflib
+import inspect
 from .catalog.builder import build_catalog_from_stage
 from .catalog.io import load_catalog_json, save_catalog_json
 from .catalog.extract import tokenize
@@ -310,7 +311,7 @@ class CernOpsAPI:
                     "name": "cern.scene.focus_on",
                     "description": (
                         "Frame the viewport camera smoothly on the given prim paths. "
-                        "Use when the user says 'zoom to', 'focus on', 'look at', 'fly to', "
+                        "Use when the user says 'zoom to', 'zoom into', 'focus on', 'look at', 'fly to', 'go to'"
                         "'center on', or 'show me' a specific element. "
                         "Call cern.resolve.targets first if you only have text or an identifier rather than real USD prim paths."
                         "Camera is released after framing so the user can move freely."
@@ -408,11 +409,44 @@ class CernOpsAPI:
     def call(self, tool_name: str, **kwargs) -> Dict[str, Any]:
         fn = self._tools.get(tool_name)
         if not fn:
-            return {"ok": False, "error": f"Unknown tool '{tool_name}'", "available": self.list_tools()}
+            return {
+                "ok": False,
+                "error_code": "UNKNOWN_TOOL",
+                "error": f"Unknown tool '{tool_name}'",
+                "user_message": "I couldn't complete that action because the requested tool does not exist.",
+                "available": self.list_tools(),
+            }
+
+        filtered_kwargs, unexpected = self._filter_supported_kwargs(fn, kwargs)
+
         try:
-            return {"ok": True, "result": fn(**kwargs)}
+            result = fn(**filtered_kwargs)
+
+            response = {
+                "ok": True,
+                "result": result,
+            }
+
+            if unexpected:
+                response["ignored_kwargs"] = unexpected
+
+            return response
+
+        except TypeError as e:
+            return {
+                "ok": False,
+                "error_code": "TOOL_INVOCATION_ERROR",
+                "error": str(e),
+                "user_message": "I couldn't complete that action because the tool call was malformed.",
+            }
+
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            return {
+                "ok": False,
+                "error_code": "TOOL_EXECUTION_ERROR",
+                "error": str(e),
+                "user_message": "I couldn't complete that action because of an internal tool error.",
+            }
 
     def tool_specs(self) -> List[Dict[str, Any]]:
         return list(self._tool_specs)
@@ -434,10 +468,15 @@ class CernOpsAPI:
             return {
                 "ok": False,
                 "affected_paths": [],
-                "warnings": [raw.get("error", "unknown_error")],
+                "warnings": [],
                 "undo_hint": "No changes were applied.",
                 "recommended_action": None,
                 "requires_clarification": False,
+                "meta": {
+                    "error": raw.get("error", "unknown_error"),
+                    "error_code": raw.get("error_code"),
+                    "user_message": raw.get("user_message"),
+                },
             }
 
         result = raw.get("result")
@@ -500,6 +539,26 @@ class CernOpsAPI:
             "requires_clarification": False,
             "meta": {"tool": name, "result": result},
         }
+    
+    def _filter_supported_kwargs(self, fn, kwargs: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+        signature = inspect.signature(fn)
+        parameters = signature.parameters
+
+        if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+            return dict(kwargs), []
+
+        accepted = {
+            name
+            for name, param in parameters.items()
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
+
+        filtered = {key: value for key, value in kwargs.items() if key in accepted}
+        unexpected = [key for key in kwargs.keys() if key not in accepted]
+        return filtered, unexpected
 
     # catalog
     def catalog_status(self) -> Dict[str, Any]:
