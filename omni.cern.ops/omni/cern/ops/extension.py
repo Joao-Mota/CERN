@@ -2,9 +2,16 @@ import omni.ext
 import omni.usd
 import omni.kit.app
 import carb.settings
+from pxr import UsdGeom
+from omni.kit.viewport.utility import get_active_viewport
 from omni.cern.ops import api as ops_api
 
 SETTINGS_PREFIX = "/omni/cern/ops"
+
+# Hardcoded camera settings
+CAMERA_PATH = "/OmniverseKit_Persp"
+CAMERA_FOCAL_LENGTH = 8
+
 
 class OmniCernOpsExtension(omni.ext.IExt):
     def on_startup(self, ext_id: str):
@@ -17,6 +24,16 @@ class OmniCernOpsExtension(omni.ext.IExt):
         s.set_default(f"{SETTINGS_PREFIX}/catalog/dir_mode", "next_to_stage")
         s.set_default(f"{SETTINGS_PREFIX}/catalog/dir_fallback", "${app_data}/cern/catalogs")
         s.set_default(f"{SETTINGS_PREFIX}/catalog/rebuild_on_stage_open", True)
+
+        task_csv = s.get("/exts/omni.cern.ops/task_csv/task_path")
+
+        if task_csv:
+            try:
+                ops_api.load_task_csv_data(task_csv)
+                print("[omni.cern.ops] Task CSV loaded")
+                print("[omni.cern.ops] Stats:", ops_api.get_task_csv_data_stats())
+            except Exception as e:
+                print(f"[omni.cern.ops] Failed to load task CSV: {e}")
 
         try:
             self._stage_sub = omni.usd.get_context().get_stage_event_stream().create_subscription_to_pop(
@@ -34,19 +51,58 @@ class OmniCernOpsExtension(omni.ext.IExt):
         try:
             stage = omni.usd.get_context().get_stage()
             if stage is not None:
+                self._apply_camera_focal_length(stage)
+
                 st = ops_api.get_catalog_status()
                 if st.get("loaded"):
                     print("[omni.cern.ops] Stage already open: catalog found, loading...")
                     ops_api.refresh_catalog_state(emit_event=True)
+                    try:
+                        ops_api.rebuild_task_csv_matches_for_stage()
+                        print("[omni.cern.ops] Task matches rebuilt for current stage")
+                        print("[omni.cern.ops] Stats:", ops_api.get_task_csv_data_stats())
+                    except Exception as e:
+                        print(f"[omni.cern.ops] task match rebuild failed: {e}")
                 else:
                     print("[omni.cern.ops] Stage already open: no catalog found, building...")
                     ops_api.rebuild_catalog_for_stage()
                     ops_api.refresh_catalog_state(emit_event=True)
+                    try:
+                        ops_api.rebuild_task_csv_matches_for_stage()
+                        print("[omni.cern.ops] Task matches rebuilt for current stage")
+                        print("[omni.cern.ops] Stats:", ops_api.get_task_csv_data_stats())
+                    except Exception as e:
+                        print(f"[omni.cern.ops] task match rebuild failed: {e}")
         except Exception as e:
             print(f"[omni.cern.ops] startup catalog check failed: {e}")
 
     def on_shutdown(self):
         self._stage_sub = None
+
+        try:
+            ops_api.clear_task_csv_data()
+        except Exception:
+            pass
+
+    def _apply_camera_focal_length(self, stage):
+        try:
+            camera_path = "/OmniverseKit_Persp"
+            focal_length = 8.0
+
+            viewport = get_active_viewport()
+            if viewport:
+                viewport.camera_path = camera_path
+
+            cam = UsdGeom.Camera.Get(stage, camera_path)
+            if not cam:
+                print(f"[omni.cern.ops] Camera not found at path: {camera_path}")
+                return
+
+            cam.GetFocalLengthAttr().Set(float(focal_length))
+            print(f"[omni.cern.ops] Set camera focal length to {cam.GetFocalLengthAttr().Get()} for {camera_path}")
+
+        except Exception as e:
+            print(f"[omni.cern.ops] Failed to set camera focal length: {e}")
 
     def _is_event(self, event, name: str) -> bool:
         t = getattr(event, "type", None)
@@ -80,6 +136,14 @@ class OmniCernOpsExtension(omni.ext.IExt):
 
         if t_val == 12 and getattr(self, "_pending_catalog_build", False):
             self._pending_catalog_build = False
+
+            try:
+                stage = omni.usd.get_context().get_stage()
+                if stage is not None:
+                    self._apply_camera_focal_length(stage)
+            except Exception as e:
+                print(f"[omni.cern.ops] failed to apply camera focal length after load: {e}")
+
             if bool(s.get(f"{SETTINGS_PREFIX}/catalog/rebuild_on_stage_open")):
                 try:
                     st = ops_api.get_catalog_status()

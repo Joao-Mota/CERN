@@ -2,12 +2,13 @@ from __future__ import annotations
 from typing import Any, Dict, List
 from .extract import (
     extract_plm_fields,
+    extract_layout_fields,
     extract_parent_scope,
     tokenize,
     iter_prims,
 )
 
-CATALOG_VERSION = 3
+CATALOG_VERSION = 4
 
 
 def build_catalog_from_stage(
@@ -22,13 +23,30 @@ def build_catalog_from_stage(
 
     for prim in iter_prims(stage, xforms_only=index_xforms_only):
         plm = extract_plm_fields(prim)
+        layout = extract_layout_fields(prim)    
         item_number = plm["plm_item_number"]
 
         prim_path = str(prim.GetPath())
         parent_path = extract_parent_scope(prim)
 
-        description = plm["plm_description"] or prim.GetName()
         prim_type_name = str(prim.GetTypeName()) if prim.GetTypeName() else None
+
+        search_text = _join_search_parts(
+            plm["plm_description"],
+            prim.GetName(),
+            plm["plm_item_number"],
+            plm["plm_drawing_ref"],
+            plm["plm_id"],
+            layout.get("layout_name"),
+            layout.get("layout_doc_number"),
+            layout.get("layout_type_name"),
+            layout.get("layout_machine"),
+            layout.get("layout_description"),
+            layout.get("element_description"),
+            layout.get("element_layout_name"),
+            layout.get("element_layout_type_name"),
+            layout.get("element_machine"),
+        )
 
         entry = {
             "type": plm["plm_classification"] or prim_type_name,
@@ -41,7 +59,8 @@ def build_catalog_from_stage(
             "plm_id": plm["plm_id"],
             "prim_path": prim_path,
             "parent_path": parent_path,
-            "tokens": tokenize(description),
+            "tokens": tokenize(search_text),
+            **layout
         }
 
         idx = len(items)
@@ -77,3 +96,6 @@ def build_catalog_from_stage(
 def _iso_now() -> str:
     import datetime
     return datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+def _join_search_parts(*parts: Any) -> str:
+    return " ".join(str(p).strip() for p in parts if p is not None and str(p).strip())

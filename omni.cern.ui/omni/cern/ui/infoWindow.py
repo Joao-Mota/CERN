@@ -198,6 +198,15 @@ class InfoWindow:
 
         return None
 
+    def _has_any_value(self, item, keys):
+        if not item:
+            return False
+        for key in keys:
+            value = item.get(key)
+            if value is not None and str(value).strip() != "":
+                return True
+        return False
+
     def _rebuild_content(self):
         self._content.clear()
 
@@ -237,13 +246,68 @@ class InfoWindow:
             self._add_row("Material", item.get("material"))
             self._add_row("PLM ID", item.get("plm_id"))
 
+            layout_keys = ["element_anchor","element_dcum_start","element_dcum_end","element_description","element_layout_name","element_layout_type_name","element_machine","layout_anchor","layout_dcum_valid_from_day","layout_dcum_valid_from_tag",
+                "layout_dcum_expiry_day","layout_dcum_expiry_tag","layout_description","layout_detail","layout_detail_description","layout_detail_id","layout_detail_text","layout_doc_number","layout_doc_ref_id","layout_doc_revision","layout_id",
+                "layout_name","layout_type_id","layout_type_name","layout_machine","layout_model_transform_description","layout_model_transform_id","layout_model_transform_name",]
+
+            if self._has_any_value(item, layout_keys):
+                self._add_section("Layout")
+                self._add_row("Element Anchor", item.get("element_anchor"))
+                self._add_row("Element DCUM Start", item.get("element_dcum_start"))
+                self._add_row("Element DCUM End", item.get("element_dcum_end"))
+                self._add_row("Element Description", item.get("element_description"))
+                self._add_row("Element Layout Name", item.get("element_layout_name"))
+                self._add_row("Element Layout Type", item.get("element_layout_type_name"))
+                self._add_row("Element Machine", item.get("element_machine"))
+
+                self._add_row("Layout Anchor", item.get("layout_anchor"))
+                self._add_row("Layout Valid From Day", item.get("layout_dcum_valid_from_day"))
+                self._add_row("Layout Valid From Tag", item.get("layout_dcum_valid_from_tag"))
+                self._add_row("Layout Expiry Day", item.get("layout_dcum_expiry_day"))
+                self._add_row("Layout Expiry Tag", item.get("layout_dcum_expiry_tag"))
+                self._add_row("Layout Description", item.get("layout_description"))
+                self._add_row("Layout Detail", item.get("layout_detail"))
+                self._add_row("Layout Detail Description", item.get("layout_detail_description"))
+                self._add_row("Layout Detail ID", item.get("layout_detail_id"))
+                self._add_row("Layout Detail Text", item.get("layout_detail_text"))
+                self._add_row("Layout Doc Number", item.get("layout_doc_number"))
+                self._add_row("Layout Doc Ref ID", item.get("layout_doc_ref_id"))
+                self._add_row("Layout Doc Revision", item.get("layout_doc_revision"))
+                self._add_row("Layout ID", item.get("layout_id"))
+                self._add_row("Layout Name", item.get("layout_name"))
+                self._add_row("Layout Type ID", item.get("layout_type_id"))
+                self._add_row("Layout Type Name", item.get("layout_type_name"))
+                self._add_row("Layout Machine", item.get("layout_machine"))
+                self._add_row("Model Transform Description", item.get("layout_model_transform_description"))
+                self._add_row("Model Transform ID", item.get("layout_model_transform_id"))
+                self._add_row("Model Transform Name", item.get("layout_model_transform_name"))
+
+            element_layout_name = item.get("element_layout_name")
+            tasks = ops_api.get_tasks_for_layout_name(element_layout_name)
+            stats = ops_api.get_task_csv_data_stats()
+            self._add_row("Task CSV Ready", str(stats.get("ready")))
+            self._add_row("Tasks Total", str(stats.get("tasks_total")))
+
+            self._add_section("Task CSV Debug")
+            self._add_row("Selected Layout Name", element_layout_name)
+            self._add_row("Matched Tasks", str(len(tasks)))
+
+            for i, task in enumerate(tasks[:5], start=1):
+                self._add_row(f"Task {i} Name", task.get("NAME"))
+                self._add_row(f"Task {i} ID", task.get("ID"))
+                self._add_row(f"Task {i} Matched Layout", task.get("_matched_layout_name"))
+                self._add_row(f"Task {i} Location", task.get("_matched_location_name"))
+                self._add_row(f"Task {i} Source", task.get("_match_source"))
+                ui.Spacer(height=4)
+
     def _add_section(self, title):
         ui.Spacer(height=6)
         ui.Label(title, height=20, style={"color": 0xFFAAAAAA})
 
     def _add_row(self, label, value):
-        value = "" if value is None else str(value)
+        if value is None or str(value).strip() == "":
+            return
         with ui.HStack(height=24, spacing=8):
             ui.Label(f"{label}:", width=150, style={"color": 0xFF888888})
             field = ui.StringField(height=22)
-            field.model.set_value(value)
+            field.model.set_value(str(value))

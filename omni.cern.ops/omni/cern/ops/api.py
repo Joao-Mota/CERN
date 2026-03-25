@@ -28,7 +28,29 @@ from .worksets import (
     delete_workset,
 )
 
-SEARCHABLE_TEXT_FIELDS = ["document_number", "definition", "cern_drawing_reference", "plm_id"]
+from .task_csv_service import (
+    load_task_csv,
+    rebuild_task_matches,
+    clear_task_csv_index,
+    is_task_csv_index_ready,
+    get_tasks_for_layout_name,
+    get_task_csv_stats,
+)
+
+SEARCHABLE_TEXT_FIELDS = [
+    "document_number",
+    "definition",
+    "cern_drawing_reference",
+    "plm_id",
+    "layout_name",
+    "layout_doc_number",
+    "layout_type_name",
+    "layout_machine",
+    "layout_description",
+    "layout_detail_description",
+    "layout_machine",
+    "element_layout_name",
+]
 SETTINGS_PREFIX = "/omni/cern/ops"
 _CATALOG_CACHE: Dict[str, Any] = {"path": None, "data": None}
 _SEARCH_INDEX_CACHE = {}
@@ -777,7 +799,49 @@ def get_current_selection_parent_paths() -> List[str]:
 
     return parent_paths
 
+# task CSV data
 
+def load_task_csv_data(task_csv_path: str) -> None:
+    load_task_csv(task_csv_path)
+
+
+def rebuild_task_csv_matches_for_stage() -> None:
+    catalog = load_catalog_for_stage()
+    if not catalog:
+        rebuild_task_matches([])
+        return
+
+    names = []
+    seen = set()
+
+    for item in catalog.get("items", []):
+        name = item.get("element_layout_name")
+        if name and name not in seen:
+            names.append(name)
+            seen.add(name)
+
+    rebuild_task_matches(names)
+
+
+def clear_task_csv_data() -> None:
+    clear_task_csv_index()
+
+
+def task_csv_data_ready() -> bool:
+    return is_task_csv_index_ready()
+
+
+def get_tasks_for_layout_name_api(layout_name: str | None):
+    return get_tasks_for_layout_name(layout_name)
+
+
+def get_tasks_for_layout_name(layout_name: str | None):
+    from .task_csv_service import get_tasks_for_layout_name as _get
+    return _get(layout_name)
+
+
+def get_task_csv_data_stats():
+    return get_task_csv_stats()
 
 # Catalog API
 
@@ -1291,7 +1355,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     for s, item in top_scored:
         label = (
             item.get("definition")
+            or item.get("layout_name")
             or item.get("document_number")
+            or item.get("layout_doc_number")
             or item.get("plm_id")
             or "Unnamed"
         )
