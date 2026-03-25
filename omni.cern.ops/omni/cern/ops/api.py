@@ -160,6 +160,7 @@ class CernOpsAPI:
                         "properties": {
                             "query": {"type": "string"},
                             "max_results": {"type": "integer", "default": 50},
+                            "action_intent": {"type": "string", "description": "Optional intended action such as select, hide_except, ghost_except, or focus so broad-result handling can stay deterministic but intent-aware."},
                         },
                         "required": ["query"],
                     },
@@ -180,6 +181,7 @@ class CernOpsAPI:
                         "properties": {
                             "query": {"type": "string"},
                             "max_results": {"type": "integer", "default": 20},
+                            "action_intent": {"type": "string", "description": "Optional intended action such as select, find, highlight, hide_except, ghost_except, or focus."},
                         },
                         "required": ["query"],
                     },
@@ -530,6 +532,9 @@ class CernOpsAPI:
                 normalized["broad_query"] = bool(result.get("broad_query", False))
                 normalized["narrowing_hints"] = result.get("narrowing_hints", [])
                 normalized["resolution_mode"] = result.get("resolution_mode")
+                normalized["match_count"] = result.get("match_count")
+                normalized["broad_scope"] = result.get("broad_scope")
+                normalized["safe_to_apply"] = bool(result.get("safe_to_apply", False))
 
                 count = len(affected_paths)
                 if count > 0 and not normalized["requires_clarification"]:
@@ -1006,7 +1011,7 @@ def _coerce_keep_paths_to_real_prim_paths(keep_paths) -> List[str]:
             out.append(p)
     return out
 
-def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
+def resolve_targets(query: str, max_results: int = 50, action_intent: str | None = None) -> Dict[str, Any]:
     query = (query or "").strip()
     if not query:
         return {
@@ -1035,7 +1040,7 @@ def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
             "warnings": [] if r.get("prim_paths") else [f"No matches found for document number {document_number}."],
         }
 
-    r = search_text(query, max_results=max_results)
+    r = search_text(query, max_results=max_results, action_intent=action_intent)
 
     print("[resolve_targets]", {
         "query": query,
@@ -1061,6 +1066,9 @@ def resolve_targets(query: str, max_results: int = 50) -> Dict[str, Any]:
         "broad_query": r.get("broad_query", False),
         "narrowing_hints": r.get("narrowing_hints", []),
         "recommended_action": r.get("recommended_action", "none"),
+        "match_count": r.get("match_count", len(r.get("affected_paths", []))),
+        "broad_scope": r.get("broad_scope"),
+        "safe_to_apply": bool(r.get("safe_to_apply", False)),
         "warnings": [] if r.get("affected_paths") else [f"No matches found for '{query}'."],
     }
 
@@ -1197,6 +1205,7 @@ def _classify_search_result(
     query: str,
     candidate_groups: list[dict],
     results: list[dict],
+    action_intent: str | None = None,
 ) -> dict:
     if not results:
         return {
@@ -1207,6 +1216,9 @@ def _classify_search_result(
             "suggestion": None,
             "broad_query": False,
             "narrowing_hints": [],
+            "match_count": 0,
+            "broad_scope": "none",
+            "safe_to_apply": False,
         }
 
     top_score = candidate_groups[0]["top_score"] if candidate_groups else 0.0
@@ -1217,21 +1229,44 @@ def _classify_search_result(
     total_results = len(results)
     total_groups = len(candidate_groups)
     top_group_count = candidate_groups[0]["count"] if candidate_groups else 0
+    intent = (action_intent or "").strip().lower()
+    low_risk_intents = {"select", "highlight", "find", "search"}
+    broad_count = total_results > 25 or top_group_count > 10 or total_groups > 6
 
     # 1) broad first: too many matches is more important than weak top confidence
-    if total_results > 25 or top_group_count > 10 or total_groups > 6:
+    if broad_count:
         hints = _make_narrowing_hints(query, candidate_groups)
+        if intent in low_risk_intents and total_results <= 300:
+            return {
+                "classification": "broad_actionable",
+                "requires_clarification": False,
+                "recommended_action": "select_or_apply",
+                "clarification_text": (
+                    f"I found {total_results} matches for '{query}' and can apply this to all of them. "
+                    f"You can narrow by type, sector, or parent assembly if needed."
+                ),
+                "suggestion": top_label,
+                "broad_query": True,
+                "narrowing_hints": hints,
+                "match_count": total_results,
+                "broad_scope": "coherent_many",
+                "safe_to_apply": True,
+            }
+
         return {
-            "classification": "broad",
+            "classification": "broad_confirm",
             "requires_clarification": True,
             "recommended_action": "narrow_or_confirm",
             "clarification_text": (
-                f"I found many matches for '{query}'. "
-                f"Please be more specific, for example by type, sector, or parent assembly."
+                f"I found {total_results} matches for '{query}'. "
+                f"Do you want me to apply this to all of them, or narrow by type, sector, or parent assembly?"
             ),
             "suggestion": top_label,
             "broad_query": True,
             "narrowing_hints": hints,
+            "match_count": total_results,
+            "broad_scope": "coherent_many",
+            "safe_to_apply": False,
         }
 
     # 2) ambiguous
@@ -1245,6 +1280,9 @@ def _classify_search_result(
             "suggestion": top_label,
             "broad_query": False,
             "narrowing_hints": [],
+            "match_count": total_results,
+            "broad_scope": "multiple_groups",
+            "safe_to_apply": False,
         }
 
     # 3) weak match
@@ -1257,6 +1295,9 @@ def _classify_search_result(
             "suggestion": top_label,
             "broad_query": False,
             "narrowing_hints": [],
+            "match_count": total_results,
+            "broad_scope": "weak",
+            "safe_to_apply": False,
         }
 
     # 4) clear
@@ -1268,9 +1309,12 @@ def _classify_search_result(
         "suggestion": top_label,
         "broad_query": False,
         "narrowing_hints": [],
+        "match_count": total_results,
+        "broad_scope": "clear",
+        "safe_to_apply": True,
     }
 
-def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
+def search_text(query: str, max_results: int = 20, action_intent: str | None = None) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
     if not cat:
         return {"ok": False, "error": "no_catalog", "results": []}
@@ -1281,7 +1325,7 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         return {"ok": False, "error": "empty_query", "results": []}
 
     catalog_key = _catalog_cache_key(cat)
-    cache_key = (catalog_key, normalized_query, max_results)
+    cache_key = (catalog_key, normalized_query, max_results, (action_intent or "").strip().lower())
     cached_result = _SEARCH_RESULT_CACHE.get(cache_key)
     if cached_result is not None:
         return cached_result
@@ -1400,7 +1444,7 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
 
     candidate_groups.sort(key=lambda x: (-x["top_score"], -x["count"], x["label"]))
 
-    classification_info = _classify_search_result(query, candidate_groups, results)
+    classification_info = _classify_search_result(query, candidate_groups, results, action_intent=action_intent)
 
     classification = classification_info["classification"]
     requires_clarification = classification_info["requires_clarification"]
@@ -1409,6 +1453,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
     suggestion = classification_info["suggestion"]
     broad_query = classification_info["broad_query"]
     narrowing_hints = classification_info["narrowing_hints"]
+    match_count = classification_info["match_count"]
+    broad_scope = classification_info["broad_scope"]
+    safe_to_apply = classification_info["safe_to_apply"]
 
     clarification_prompt = None
     if classification == "ambiguous":
@@ -1422,26 +1469,14 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
             f"The query '{query}' weakly matches '{suggestion}'. "
             f"Ask the user to confirm before applying any action."
         )
-    elif classification == "broad":
+    elif classification == "broad_confirm":
         clarification_prompt = (
-            f"The query '{query}' is too broad and matches many results. "
-            f"Ask the user to narrow it by type, sector, or parent assembly."
+            f"The query '{query}' matches many results. Ask whether to apply the action to all matches or narrow by type, sector, or parent assembly."
         )
-
-    if recommended_action == "select_or_apply" and len(results) > 15:
-        recommended_action = "narrow_or_confirm"
-        classification = "broad"
-        broad_query = True
-        if not clarification_text:
-            clarification_text = (
-                f"I found many matches for '{query}'. "
-                f"Please be more specific, for example by type, sector, or parent assembly."
-            )
-        if not clarification_prompt:
-            clarification_prompt = (
-                f"The query '{query}' is too broad and matches many results. "
-                f"Ask the user to narrow it by type, sector, or parent assembly."
-            )
+    elif classification == "broad_actionable":
+        clarification_prompt = (
+            f"The query '{query}' matches many results but forms one coherent set. It is safe to apply low-risk actions such as select to all matches."
+        )
 
     result = {
         "ok": True,
@@ -1458,6 +1493,9 @@ def search_text(query: str, max_results: int = 20) -> Dict[str, Any]:
         "classification": classification,
         "broad_query": broad_query,
         "narrowing_hints": narrowing_hints,
+        "match_count": match_count,
+        "broad_scope": broad_scope,
+        "safe_to_apply": safe_to_apply,
     }
 
     if len(_SEARCH_RESULT_CACHE) > 200:

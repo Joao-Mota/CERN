@@ -276,7 +276,13 @@ class ControlsWindow:
         self._selected_result_path = None
         self.set_results(results, total=total)
 
-        if result.get("requires_clarification"):
+        classification = result.get("classification")
+        if classification == "broad_actionable":
+            self._status_label.text = result.get(
+                "clarification_text",
+                f"Found {total} result(s). This broad set is actionable.",
+            )
+        elif result.get("requires_clarification"):
             self._status_label.text = result.get(
                 "clarification_text",
                 "I’m not sure. Did you mean one of these results?",
