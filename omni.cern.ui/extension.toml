@@ -11,6 +11,8 @@ readme = "README.md"
 "omni.usd" = {}
 "omni.kit.menu.utils" = {}
 "omni.cern.ops" = {}
+"omni.kit.widget.viewport" = {}
+"omni.kit.viewport.utility" = {}
 
 [[python.module]]
 name = "omni.cern.ui"
