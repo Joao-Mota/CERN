@@ -605,8 +605,13 @@ class CernOpsAPI:
     def resolve_document_number(self, document_number: str) -> Dict[str, Any]:
         return resolve_document_number(document_number)
     
-    def resolve_targets_tool(self, query: str, max_results: int = 50) -> Dict[str, Any]:
-        return resolve_targets(query, max_results=max_results)
+    def resolve_targets_tool(
+        self,
+        query: str,
+        max_results: int = 50,
+        action_intent: str | None = None,
+    ) -> Dict[str, Any]:
+        return resolve_targets(query, max_results=max_results, action_intent=action_intent)
 
     # scene
     def scene_select(self, prim_paths: List[str], replace: bool = True) -> Dict[str, Any]:
@@ -1231,19 +1236,28 @@ def _classify_search_result(
     top_group_count = candidate_groups[0]["count"] if candidate_groups else 0
     intent = (action_intent or "").strip().lower()
     low_risk_intents = {"select", "highlight", "find", "search"}
+    scene_apply_intents = {"hide_except", "ghost_except", "focus"}
     broad_count = total_results > 25 or top_group_count > 10 or total_groups > 6
 
-    # 1) broad first: too many matches is more important than weak top confidence
+    dominant_group = (
+        total_groups == 1
+        or (
+            candidate_groups
+            and top_group_count >= max(10, int(0.75 * total_results))
+            and total_groups <= 3
+        )
+    )
+
     if broad_count:
         hints = _make_narrowing_hints(query, candidate_groups)
-        if intent in low_risk_intents and total_results <= 300:
+
+        if dominant_group and total_results <= 300 and intent in (low_risk_intents | scene_apply_intents):
             return {
                 "classification": "broad_actionable",
                 "requires_clarification": False,
                 "recommended_action": "select_or_apply",
                 "clarification_text": (
-                    f"I found {total_results} matches for '{query}' and can apply this to all of them. "
-                    f"You can narrow by type, sector, or parent assembly if needed."
+                    f"I found {total_results} matches for '{query}' and they form one coherent set."
                 ),
                 "suggestion": top_label,
                 "broad_query": True,
@@ -1265,7 +1279,7 @@ def _classify_search_result(
             "broad_query": True,
             "narrowing_hints": hints,
             "match_count": total_results,
-            "broad_scope": "coherent_many",
+            "broad_scope": "coherent_many" if dominant_group else "mixed_many",
             "safe_to_apply": False,
         }
 

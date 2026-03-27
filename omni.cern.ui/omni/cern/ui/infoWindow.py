@@ -285,8 +285,6 @@ class InfoWindow:
             element_layout_name = item.get("element_layout_name")
             tasks = ops_api.get_tasks_for_layout_name(element_layout_name)
             stats = ops_api.get_task_csv_data_stats()
-            self._add_row("Task CSV Ready", str(stats.get("ready")))
-            self._add_row("Tasks Total", str(stats.get("tasks_total")))
 
             self._add_section("Task CSV Debug")
             self._add_row("Selected Layout Name", element_layout_name)

@@ -9,7 +9,7 @@ from unittest import result
 from lc_agent import NetworkModifier
 from lc_agent.runnable_network import RunnableNetwork
 from lc_agent.runnable_node import RunnableNode
-from .intent_classifier import IntentClassifier, OperationType
+from .intent_classifier import IntentClassifier, OperationType, ScopeType
 from .conversation_context import PendingResolution
 from .conversation_context import get_conversation_context
 
@@ -263,6 +263,47 @@ class CERNToolModifier(NetworkModifier):
     
     def _execute_semantic_intent(self, network, node, intent) -> bool:
         query = intent.target_description
+
+        lowered_query = (intent.target_description or "").strip().lower()
+        selection_like = (
+            intent.scope == ScopeType.SELECTED
+            or lowered_query in {
+                "selected",
+                "the selected",
+                "selected object",
+                "selected objects",
+                "current selection",
+                "what i selected",
+                "what i've selected",
+                "what i have selected",
+                "my selection",
+                "these",
+                "this selection",
+            }
+        )
+
+        if selection_like:
+            if intent.operation == OperationType.HIDE_EXCEPT:
+                self._process_result(
+                    network, node, "cern.scene.hide_except_selected", {},
+                    self._ops.dispatch("cern.scene.hide_except_selected", {})
+                )
+                return True
+
+            if intent.operation == OperationType.GHOST_EXCEPT:
+                self._process_result(
+                    network, node, "cern.scene.ghost_except_selected", {},
+                    self._ops.dispatch("cern.scene.ghost_except_selected", {})
+                )
+                return True
+
+            if intent.operation == OperationType.FOCUS:
+                self._process_result(
+                    network, node, "cern.scene.focus_selected", {},
+                    self._ops.dispatch("cern.scene.focus_selected", {})
+                )
+                return True
+
         if not query:
             reply = intent.clarification_question or "What object or group do you want me to act on?"
             self._short_circuit_fired = True
@@ -328,7 +369,7 @@ class CERNToolModifier(NetworkModifier):
     
     def _maybe_handle_semantic_intent(self, network, node) -> bool:
         print(f"[semantic-intent] entered for: {self._get_latest_user_text(network)!r}")
-        if not self._intent_classifier or not self._ops:
+        if not self._ops:
             return False
 
         user_text = self._get_latest_user_text(network).strip()
@@ -336,6 +377,43 @@ class CERNToolModifier(NetworkModifier):
             return False
 
         if self._should_block_scene_execution(user_text):
+            return False
+
+        # Fast deterministic routing for selection-context references.
+        # This must happen before semantic classification so phrases like
+        # "the selected" never get sent to cern.resolve.targets.
+        if self._user_refers_to_current_selection(network):
+            lowered = user_text.lower()
+
+            if self._user_requests_parent_assembly_scope(network):
+                if any(kw in lowered for kw in ("hide", "show only", "isolate", "only")):
+                    result = self._ops.dispatch("cern.scene.hide_except_parent_of_selected", {})
+                elif "ghost" in lowered:
+                    result = self._ops.dispatch("cern.scene.ghost_except_parent_of_selected", {})
+                elif any(kw in lowered for kw in ("focus", "zoom", "frame", "center", "look at", "go to")):
+                    result = self._ops.dispatch("cern.scene.focus_selected", {})
+                else:
+                    return False
+
+                self._process_result(network, node, "selection_context_parent", {}, result)
+                return True
+
+            if any(kw in lowered for kw in ("hide", "show only", "isolate", "only")):
+                result = self._ops.dispatch("cern.scene.hide_except_selected", {})
+                self._process_result(network, node, "cern.scene.hide_except_selected", {}, result)
+                return True
+
+            if "ghost" in lowered:
+                result = self._ops.dispatch("cern.scene.ghost_except_selected", {})
+                self._process_result(network, node, "cern.scene.ghost_except_selected", {}, result)
+                return True
+
+            if any(kw in lowered for kw in ("focus", "zoom", "frame", "center", "look at", "go to")):
+                result = self._ops.dispatch("cern.scene.focus_selected", {})
+                self._process_result(network, node, "cern.scene.focus_selected", {}, result)
+                return True
+
+        if not self._intent_classifier:
             return False
 
         intent = self._intent_classifier.classify(user_text)
@@ -617,10 +695,17 @@ class CERNToolModifier(NetworkModifier):
         if classification == "broad_actionable":
             count = result.get("match_count") or len(result.get("affected_paths") or [])
             query = self._extract_query_from_args(args) or result.get("query") or "the requested objects"
+
             if name == "cern.scene.select":
                 reply_text = f"Done - I selected {count} matches for '{query}'."
+            elif name == "cern.scene.hide_except":
+                reply_text = f"Done - I isolated {count} matches for '{query}'."
+            elif name == "cern.scene.ghost_except":
+                reply_text = f"Done - I highlighted {count} matches for '{query}' and preserved the surrounding context."
+            elif name == "cern.scene.focus_on":
+                reply_text = f"Done - I focused on {count} matches for '{query}'."
             else:
-                reply_text = self._build_narrowing_text(args, result)
+                reply_text = f"Done - I applied the action to {count} matches for '{query}'."
 
         elif classification == "broad_confirm" or (result.get("broad_query") and result.get("requires_clarification")):
             reply_text = self._build_narrowing_text(args, result)

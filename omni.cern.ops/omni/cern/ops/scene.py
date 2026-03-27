@@ -13,6 +13,162 @@ CAMERA_ANIMATION_ENABLED = True
 
 # Scene operations
 
+def _split_path_segments(path: str) -> List[str]:
+    return [s for s in (path or "").split("/") if s]
+
+
+def _is_path_under_root(root_path: str, path: str) -> bool:
+    if not root_path or not path:
+        return False
+    if path == root_path:
+        return True
+    rp = root_path if root_path.endswith("/") else root_path + "/"
+    return path.startswith(rp)
+
+
+def _common_ancestor_path(paths: List[str]) -> Optional[str]:
+    if not paths:
+        return None
+
+    split_paths = [_split_path_segments(p) for p in paths if p]
+    if not split_paths:
+        return None
+
+    prefix: List[str] = []
+    for parts in zip(*split_paths):
+        if len(set(parts)) != 1:
+            break
+        prefix.append(parts[0])
+
+    if not prefix:
+        return None
+
+    return "/" + "/".join(prefix)
+
+
+def _split_path_segments(path: str) -> List[str]:
+    return [s for s in (path or "").split("/") if s]
+
+
+def _top_level_root_for_path(path: str) -> Optional[str]:
+    segs = _split_path_segments(path)
+    if not segs:
+        return None
+    return "/" + segs[0]
+
+def _is_path_under(root_path: str, path: str) -> bool:
+    if path == root_path:
+        return True
+    rp = root_path if root_path.endswith("/") else root_path + "/"
+    return path.startswith(rp)
+
+
+def _meaningful_top_level_roots(stage) -> List[str]:
+    pseudo = stage.GetPseudoRoot()
+    roots = []
+    for child in pseudo.GetChildren():
+        if not child or not child.IsValid():
+            continue
+        path = child.GetPath().pathString
+        if not path or path == "/":
+            continue
+        roots.append(path)
+    return roots
+
+
+def _infer_scene_scope_root(stage, keep_paths: List[str]) -> Optional[str]:
+    valid_keep = _valid_existing_paths(stage, keep_paths)
+    if not valid_keep:
+        return None
+
+    roots = _meaningful_top_level_roots(stage)
+    if not roots:
+        return None
+
+    containing_roots = []
+    for r in roots:
+        if all(_is_path_under(r, p) for p in valid_keep):
+            containing_roots.append(r)
+
+    if len(containing_roots) == 1:
+        return containing_roots[0]
+
+    if len(roots) == 1:
+        return roots[0]
+
+    return None
+
+def _infer_visibility_root_from_keep_paths(stage, keep_paths: List[str]) -> Optional[str]:
+    valid_paths = _valid_existing_paths(stage, keep_paths)
+    if not valid_paths:
+        return None
+
+    prims = [stage.GetPrimAtPath(p) for p in valid_paths]
+    prims = [p for p in prims if p and p.IsValid()]
+    if not prims:
+        return None
+
+    # Build ancestor chains excluding pseudo-root
+    chains = []
+    for prim in prims:
+        chain = []
+        cur = prim
+        while cur and cur.IsValid():
+            path = cur.GetPath().pathString
+            if path and path != "/":
+                chain.append(path)
+            cur = cur.GetParent()
+            if not cur or not cur.IsValid():
+                break
+        chains.append(list(reversed(chain)))  # top-down
+
+    # Common ancestor
+    common = []
+    for parts in zip(*chains):
+        if len(set(parts)) != 1:
+            break
+        common.append(parts[0])
+
+    if not common:
+        return None
+
+    # Start from deepest common ancestor and move upward until
+    # there is an actual branching context to hide.
+    for candidate in reversed(common):
+        prim = stage.GetPrimAtPath(candidate)
+        if not prim or not prim.IsValid():
+            continue
+
+        children = [c for c in prim.GetChildren() if c and c.IsValid()]
+        if len(children) > 1:
+            return candidate
+
+    # Fallback: highest real common ancestor
+    return common[0] if common else None
+
+
+def _infer_root_path_from_keep_paths(stage, keep_paths: List[str]) -> Optional[str]:
+    valid_paths = _valid_existing_paths(stage, keep_paths)
+    if not valid_paths:
+        return None
+
+    default_root = get_default_root_path(stage)
+    if default_root:
+        rp = default_root if default_root.endswith("/") else default_root + "/"
+        if all(p == default_root or p.startswith(rp) for p in valid_paths):
+            return default_root
+
+    top_levels = sorted({
+        _top_level_root_for_path(p)
+        for p in valid_paths
+        if _top_level_root_for_path(p)
+    })
+
+    if len(top_levels) == 1:
+        return top_levels[0]
+
+    return None
+
 def hide_except(
     keep_paths: List[str],
     root_path: str = None,
@@ -22,23 +178,46 @@ def hide_except(
     stage = get_stage()
     if stage is None:
         return {"ok": False, "error": "no_stage"}
-    
+
+    valid_keep_paths = _valid_existing_paths(stage, keep_paths)
+    if not valid_keep_paths:
+        return {
+            "ok": False,
+            "error": "empty_keep_paths",
+            "affected_paths": [],
+            "warnings": ["No valid target paths were found."],
+            "undo_hint": "No changes were applied.",
+        }
+
     if root_path is None:
-        root_path = get_default_root_path(stage)
+        root_path = _infer_scene_scope_root(stage, valid_keep_paths)
     if not root_path:
-        return {"ok": False, "error": "no_root_path"}
+        return {
+            "ok": False,
+            "error": "multiple_scene_roots",
+            "affected_paths": list(valid_keep_paths),
+            "warnings": [
+                "The selected objects do not fall under one unique scene root."
+            ],
+            "undo_hint": "No changes were applied.",
+        }
 
     if _get_session_layer(stage) is None:
         return {"ok": False, "error": "no_session_layer"}
 
     err, touched, prev_map, new_map = _compute_tree_visibility_maps(
         stage=stage,
-        keep_paths=keep_paths,
+        keep_paths=valid_keep_paths,
         root_path=root_path,
         non_keep_visibility="invisible",
     )
     if err:
-        return {"ok": False, "error": err}
+        return {
+            "ok": False,
+            "error": err,
+            "affected_paths": list(valid_keep_paths),
+            "undo_hint": "No changes were applied.",
+        }
 
     st = ops_state.get_state()
     prev_active_view = ops_state.active_view_to_dict(st.active_view)
@@ -46,9 +225,9 @@ def hide_except(
 
     new_active_view = {
         "mode": "hide_except",
-        "label": f"Show Only ({len(keep_paths)} target paths)",
+        "label": f"Show Only ({len(valid_keep_paths)} target paths)",
         "root_path": root_path,
-        "focus_paths": list(keep_paths),
+        "focus_paths": list(valid_keep_paths),
         "affected_paths": list(touched),
         "source_query": source_query,
     }
@@ -66,14 +245,14 @@ def hide_except(
         camera_pose_before=_cam_pose_before,
     )
     _emit_active_view_changed()
-    _auto_frame(keep_paths)
+    _auto_frame(valid_keep_paths)
 
     return {
         "ok": True,
         "mode": "hide_except",
         "root_path": root_path,
-        "count": len(keep_paths),
-        "affected_paths": list(keep_paths),
+        "count": len(valid_keep_paths),
+        "affected_paths": list(valid_keep_paths),
         "touched_paths": list(touched),
         "touched_count": len(touched),
         "applied_count": applied,
@@ -467,9 +646,13 @@ def _compute_tree_visibility_maps(
     root_path: str = None,
     non_keep_visibility: str = "invisible",
 ) -> Tuple[Optional[str], List[str], Dict[str, Optional[str]], Dict[str, Optional[str]]]:
-    
+
+    keep_paths = _valid_existing_paths(stage, keep_paths)
+    if not keep_paths:
+        return "empty_keep_paths", [], {}, {}
+
     if root_path is None:
-        root_path = get_default_root_path(stage)
+        root_path = _infer_visibility_root_from_keep_paths(stage, keep_paths)
     if not root_path:
         return "no_root_path", [], {}, {}
 
@@ -477,9 +660,9 @@ def _compute_tree_visibility_maps(
     if not root_prim or not root_prim.IsValid():
         return f"invalid_root_path: {root_path}", [], {}, {}
 
-    keep_paths = _valid_existing_paths(stage, keep_paths)
-    if not keep_paths:
-        return "empty_keep_paths", [], {}, {}
+    offending_paths = [p for p in keep_paths if not _is_path_under_root(root_path, p)]
+    if offending_paths:
+        return "keep_paths_not_under_root", [], {}, {}
 
     trie = _build_keep_trie(root_path, keep_paths)
     if not trie and root_path not in keep_paths:
@@ -511,7 +694,6 @@ def _compute_tree_visibility_maps(
 
     prev_map = _capture_visibility_snapshot(stage, touched)
     return None, touched, prev_map, new_map
-
 
 
 # State / history helpers
