@@ -1,4 +1,4 @@
-"""Pure Python coordinate-math helpers — zero Kit/omni dependencies.
+"""Pure Python coordinate-math helpers - zero Kit/omni dependencies.
 
 Extracted here so the logic can be unit-tested outside the Kit runtime.
 All functions are stateless and use only Python builtins.

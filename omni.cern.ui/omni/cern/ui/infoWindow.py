@@ -215,20 +215,13 @@ class InfoWindow:
                 ui.Label("Select an object in the viewport or from the controls window.", word_wrap=True)
                 return
 
-            assembly_text = "Assembly: —"
+            assembly_text = "Assembly: -"
             if self._assembly_item:
                 assembly_def = self._assembly_item.get("definition") or "Unknown"
                 assembly_doc = self._assembly_item.get("document_number") or "No document number"
                 assembly_text = f"Assembly: {assembly_def} ({assembly_doc})"
 
             ui.Label(assembly_text, height=24, style={"color": 0xFFCCCCCC})
-
-            if self._next_assembly_path:
-                ui.Button(
-                    "Select Parent Assembly",
-                    height=28,
-                    clicked_fn=lambda p=self._next_assembly_path: self._set_selection(p),
-                )
 
             item = self._selected_item
             if not item:

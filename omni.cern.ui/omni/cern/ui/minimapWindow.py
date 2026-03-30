@@ -358,12 +358,15 @@ class MinimapWindow:
         rotate_op.Set(Gf.Vec3f(0.0, 0.0, 0.0))
 
     def _subscribe_stage_events(self):
+        if getattr(self, "_stage_events_sub", None) is not None:
+            return
+
         usd_context = omni.usd.get_context()
-        if usd_context is None:
+        if not usd_context:
             return
 
         stream = usd_context.get_stage_event_stream()
-        self._stage_event_sub = stream.create_subscription_to_pop(
+        self._stage_events_sub = stream.create_subscription_to_pop(
             self._on_stage_event,
             name="cern_minimap_stage_events",
         )

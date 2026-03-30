@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Any, Dict, List
+import re
 from .extract import (
     extract_plm_fields,
     extract_layout_fields,
@@ -8,7 +9,7 @@ from .extract import (
     iter_prims,
 )
 
-CATALOG_VERSION = 4
+CATALOG_VERSION = 7
 
 
 def build_catalog_from_stage(
@@ -22,9 +23,20 @@ def build_catalog_from_stage(
     skipped_no_ids = 0
 
     for prim in iter_prims(stage, xforms_only=index_xforms_only):
+        # Skip nodes with no document_number and definition starting with "ST" followed by a digit
+        definition = prim.GetName()
+        if re.match(r"^ST\d", definition) and not prim.GetAttribute("document_number"):
+            continue  # Skip this node
+
+        # Check if the Xform node has no document_number and no children (or no PLM data)
+        # If it has PLM data, we include it, even if it has no children
         plm = extract_plm_fields(prim)
+        if prim.GetTypeName() == "Xform" and not prim.GetChildren() and not plm.get("plm_id"):
+            continue  # Skip this Xform node with no PLM data and no children
+
+        # Extract PLM and layout fields
         layout = extract_layout_fields(prim)    
-        item_number = plm["plm_item_number"]
+        item_number = plm.get("plm_item_number")
 
         prim_path = str(prim.GetPath())
         parent_path = extract_parent_scope(prim)
@@ -32,11 +44,11 @@ def build_catalog_from_stage(
         prim_type_name = str(prim.GetTypeName()) if prim.GetTypeName() else None
 
         search_text = _join_search_parts(
-            plm["plm_description"],
+            plm.get("plm_description", ""),
             prim.GetName(),
-            plm["plm_item_number"],
-            plm["plm_drawing_ref"],
-            plm["plm_id"],
+            plm.get("plm_item_number", ""),
+            plm.get("plm_drawing_ref", ""),
+            plm.get("plm_id", ""),
             layout.get("layout_name"),
             layout.get("layout_doc_number"),
             layout.get("layout_type_name"),
@@ -49,14 +61,14 @@ def build_catalog_from_stage(
         )
 
         entry = {
-            "type": plm["plm_classification"] or prim_type_name,
+            "type": plm.get("plm_classification") or prim_type_name,
             "document_number": item_number,
-            "version": plm["plm_revision"],
-            "definition": plm["plm_description"] or prim.GetName(),
-            "cern_drawing_reference": plm["plm_drawing_ref"],
-            "state": plm["plm_state"],
-            "material": plm["plm_material"],
-            "plm_id": plm["plm_id"],
+            "version": plm.get("plm_revision"),
+            "definition": plm.get("plm_description") or prim.GetName(),
+            "cern_drawing_reference": plm.get("plm_drawing_ref"),
+            "state": plm.get("plm_state"),
+            "material": plm.get("plm_material"),
+            "plm_id": plm.get("plm_id"),
             "prim_path": prim_path,
             "parent_path": parent_path,
             "tokens": tokenize(search_text),
