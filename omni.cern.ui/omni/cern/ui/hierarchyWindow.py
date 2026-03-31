@@ -3,6 +3,8 @@ import re
 
 import omni.ui as ui
 import omni.usd
+import asyncio
+import omni.kit.app
 
 from omni.cern.ops import api as ops_api
 from omni.cern.ops import state as ops_state
@@ -215,11 +217,62 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
 
     return roots
 
+class HierarchyDelegate(ui.AbstractItemDelegate):
+    def __init__(self):
+        super().__init__()
+        self._widgets_by_path = {}
+        self._tree = None
+
+    def set_tree(self, tree):
+        self._tree = tree
+
+    def build_branch(self, model, item, column_id, level, expanded):
+        ui.Spacer(width=level * 16)
+
+        if not model.can_item_have_children(item):
+            ui.Spacer(width=16)
+            return
+
+        def _toggle():
+            if self._tree is None:
+                return
+            try:
+                self._tree.set_expanded(item, not expanded, False)
+            except Exception:
+                pass
+
+        with ui.HStack(width=16, height=16):
+            ui.Button(
+                "-" if expanded else "+",
+                width=16,
+                height=16,
+                clicked_fn=_toggle,
+            )
+
+    def build_widget(self, model, item, column_id, level, expanded):
+        prim_path = item.data.get("prim_path")
+
+        with ui.HStack(height=24, spacing=6) as row:
+            ui.Label(
+                item.data["label"],
+                alignment=ui.Alignment.LEFT_CENTER,
+                style={"font_size": 16},
+            )
+
+        if prim_path:
+            self._widgets_by_path[prim_path] = row
+
+    def get_widget_by_path(self, prim_path: str):
+        return self._widgets_by_path.get(prim_path)
+
+    def clear_cached_widgets(self):
+        self._widgets_by_path.clear()
 
 class HierarchyWindow:
     def __init__(self, title="CERN Hierarchy"):
         self._search_results = []
         self._selected_result_path = None
+        self._syncing_tree_from_scene = False
 
         self._window = ui.Window(title, width=420, height=760)
 
@@ -248,6 +301,7 @@ class HierarchyWindow:
                 ui.Separator(height=1)
 
                 self._model = HierarchyModel()
+                self._delegate = HierarchyDelegate()
 
                 with ui.ScrollingFrame(
                     height=ui.Fraction(1),
@@ -256,6 +310,7 @@ class HierarchyWindow:
                 ):
                     self._tree = ui.TreeView(
                         self._model,
+                        delegate=self._delegate,
                         root_visible=False,
                         header_visible=False,
                         columns_resizable=False,
@@ -263,6 +318,7 @@ class HierarchyWindow:
                         keep_expanded=False,
                         style=TREE_STYLE,
                     )
+                    self._delegate.set_tree(self._tree)
                     self._tree.set_selection_changed_fn(self._on_tree_selection_changed)
 
         ops_state.subscribe(self._on_ops_event)
@@ -319,9 +375,80 @@ class HierarchyWindow:
         else:
             self._counts_label.text = f"{len(items)} items"
 
+    def _set_usd_selection(self, paths):
+        ctx = omni.usd.get_context()
+        if ctx and ctx.get_selection():
+            ctx.get_selection().set_selected_prim_paths(paths, True)
+
+    def _find_best_tree_path(self, prim_path: str):
+        current = prim_path
+        while current:
+            if self._model.get_item_by_path(current) is not None:
+                return current
+            current = _parent_path(current)
+        return None
+
+    def _expand_to_tree_path(self, prim_path: str):
+        chain = []
+        current = _parent_path(prim_path)
+
+        while current:
+            item = self._model.get_item_by_path(current)
+            if item is not None:
+                chain.append(item)
+            current = _parent_path(current)
+
+        for item in reversed(chain):
+            self._tree.set_expanded(item, True, False)
+
+    def _sync_tree_from_scene_selection(self):
+        ctx = omni.usd.get_context()
+        if not ctx:
+            return
+
+        selected_paths = ctx.get_selection().get_selected_prim_paths()
+        if not selected_paths:
+            self._syncing_tree_from_scene = True
+            try:
+                self._tree.clear_selection()
+            finally:
+                self._syncing_tree_from_scene = False
+            return
+
+        selected_path = selected_paths[0]
+
+        # If search is active and the selected path is outside the filtered tree,
+        # reset the filter so the item can appear.
+        if self._model.get_item_by_path(selected_path) is None and self.get_query_text():
+            self._query_field.model.set_value("")
+            self._apply_search_filter([])
+            self._tree.keep_expanded = False
+
+        target_path = self._find_best_tree_path(selected_path)
+        if not target_path:
+            return
+
+        target_item = self._model.get_item_by_path(target_path)
+        if target_item is None:
+            return
+
+        self._expand_to_tree_path(target_path)
+
+        self._syncing_tree_from_scene = True
+        try:
+            self._tree.clear_selection()
+            self._tree.toggle_selection(target_item)
+        finally:
+            self._syncing_tree_from_scene = False
+
+        self._scroll_tree_to_path(target_path)
+        self._selected_result_path = target_path
+
     def _apply_search_filter(self, results):
         self._search_results = results or []
         self._selected_result_path = None
+        if getattr(self, "_delegate", None):
+            self._delegate.clear_cached_widgets()
         self._model.set_visible_paths(self.result_paths() or None)
         self._refresh_counts()
 
@@ -335,6 +462,29 @@ class HierarchyWindow:
             self._tree.toggle_selection(item)
         except Exception:
             # If TreeView selection fails for any reason, still keep USD selection in sync below.
+            pass
+
+    def _scroll_tree_to_path(self, prim_path: str):
+        asyncio.ensure_future(self._scroll_tree_to_path_async(prim_path))
+
+    async def _scroll_tree_to_path_async(self, prim_path: str):
+        # Force visible widgets to rebuild after expansion/filter changes
+        try:
+            self._tree.dirty_widgets()
+        except Exception:
+            pass
+
+        # Wait for UI to rebuild expanded rows
+        await omni.kit.app.get_app().next_update_async()
+        await omni.kit.app.get_app().next_update_async()
+
+        row_widget = self._delegate.get_widget_by_path(prim_path)
+        if row_widget is None:
+            return
+
+        try:
+            row_widget.scroll_here_y(0.3)
+        except Exception:
             pass
 
     def on_search(self):
@@ -370,18 +520,14 @@ class HierarchyWindow:
             self._set_usd_selection([selected_prim_path])
 
         classification = result.get("classification")
-        if classification == "broad_actionable":
-            self._status_label.text = result.get(
-                "clarification_text",
-                f"Found {total} result(s). This broad set is actionable.",
-            )
-        elif result.get("requires_clarification"):
-            self._status_label.text = result.get(
-                "clarification_text",
-                "I'm not sure. Did you mean one of these results?",
-            )
-        elif results:
-            self._status_label.text = f"Found {total} result(s)."
+
+        if results:
+            if classification == "broad_actionable":
+                self._status_label.text = f"Found {total} result(s)."
+            elif result.get("requires_clarification"):
+                self._status_label.text = f"Found {total} possible match(es)."
+            else:
+                self._status_label.text = f"Found {total} result(s)."
         else:
             suggestion = result.get("suggestion")
             if suggestion:
@@ -390,6 +536,8 @@ class HierarchyWindow:
                 self._status_label.text = "No results found."
 
     def _on_refresh(self):
+        if getattr(self, "_delegate", None):
+            self._delegate.clear_cached_widgets()
         self._model.refresh()
         self._refresh_counts()
         if self.get_query_text():
@@ -403,6 +551,8 @@ class HierarchyWindow:
             ops_state.RESET,
             ops_state.VIEW_STATE_CHANGED,
         ):
+            if getattr(self, "_delegate", None):
+                self._delegate.clear_cached_widgets()
             self._model.refresh()
             if self.get_query_text():
                 self.on_search()
@@ -416,10 +566,16 @@ class HierarchyWindow:
         except Exception:
             return
 
+        if event_type == int(omni.usd.StageEventType.SELECTION_CHANGED):
+            self._sync_tree_from_scene_selection()
+            return
+
         if event_type in (
             int(omni.usd.StageEventType.OPENED),
             int(omni.usd.StageEventType.CLOSED),
         ):
+            if getattr(self, "_delegate", None):
+                self._delegate.clear_cached_widgets()
             self._model.refresh()
             if self.get_query_text():
                 self.on_search()
@@ -427,12 +583,10 @@ class HierarchyWindow:
                 self._tree.keep_expanded = False
                 self._refresh_counts()
 
-    def _set_usd_selection(self, paths):
-        ctx = omni.usd.get_context()
-        if ctx and ctx.get_selection():
-            ctx.get_selection().set_selected_prim_paths(paths, True)
-
     def _on_tree_selection_changed(self, items):
+        if self._syncing_tree_from_scene:
+            return
+
         if not items:
             return
 

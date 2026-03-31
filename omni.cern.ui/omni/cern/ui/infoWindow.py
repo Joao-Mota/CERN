@@ -279,16 +279,13 @@ class InfoWindow:
             tasks = ops_api.get_tasks_for_layout_name(element_layout_name)
             stats = ops_api.get_task_csv_data_stats()
 
-            self._add_section("Task CSV Debug")
+            self._add_section("Tasks")
             self._add_row("Selected Layout Name", element_layout_name)
             self._add_row("Matched Tasks", str(len(tasks)))
 
             for i, task in enumerate(tasks[:5], start=1):
                 self._add_row(f"Task {i} Name", task.get("NAME"))
                 self._add_row(f"Task {i} ID", task.get("ID"))
-                self._add_row(f"Task {i} Matched Layout", task.get("_matched_layout_name"))
-                self._add_row(f"Task {i} Location", task.get("_matched_location_name"))
-                self._add_row(f"Task {i} Source", task.get("_match_source"))
                 ui.Spacer(height=4)
 
     def _add_section(self, title):

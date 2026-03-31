@@ -152,8 +152,13 @@ class OmniCernOpsExtension(omni.ext.IExt):
                     else:
                         ops_api.rebuild_catalog_for_stage()
                     ops_api.refresh_catalog_state(emit_event=True)
+
+                    ops_api.rebuild_task_csv_matches_for_stage()
+                    print("[omni.cern.ops] Task matches rebuilt after stage load")
+                    print("[omni.cern.ops] Stats:", ops_api.get_task_csv_data_stats())
+
                 except Exception as e:
-                    print(f"[omni.cern.ops] catalog build failed: {e}")
+                    print(f"[omni.cern.ops] catalog/task rebuild failed: {e}")
 
         elif self._is_event(event, "CLOSED") or t_val == 5:
             ops_api.clear_catalog_cache()

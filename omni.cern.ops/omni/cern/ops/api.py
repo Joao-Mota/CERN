@@ -731,7 +731,7 @@ class CernOpsAPI:
     def scene_focus_on(self, prim_paths: List[str]) -> Dict[str, Any]:
         return focus_on(prim_paths)
 
-    def scene_search_text(self, query: str, max_results: int = 20) -> Dict[str, Any]:
+    def scene_search_text(self, query: str, max_results: int) -> Dict[str, Any]:
         return search_text(query, max_results=max_results)
 
     # worksets
@@ -1328,7 +1328,7 @@ def _classify_search_result(
         "safe_to_apply": True,
     }
 
-def search_text(query: str, max_results: int = 20, action_intent: str | None = None) -> Dict[str, Any]:
+def search_text(query: str, max_results: int | None = None, action_intent: str | None = None) -> Dict[str, Any]:
     cat = load_catalog_for_stage()
     if not cat:
         return {"ok": False, "error": "no_catalog", "results": []}
@@ -1394,7 +1394,7 @@ def search_text(query: str, max_results: int = 20, action_intent: str | None = N
 
     scored.sort(key=lambda x: -x[0])
 
-    top_scored = scored[:max_results]
+    top_scored = scored if max_results is None else scored[:max_results]
     results = [
         {
             "prim_path": i["prim_path"],
