@@ -299,6 +299,15 @@ class IntentClassifier:
             print(f"[IntentClassifier] parsed={parsed}")
 
             if isinstance(parsed, dict):
+                scope = parsed.get("scope")
+                if isinstance(scope, str):
+                    aliases = {
+                        "global": "all",
+                        "everything": "all",
+                        "current": "selected",
+                    }
+                    parsed["scope"] = aliases.get(scope.strip().lower(), scope)
+
                 intent = UserIntent(**parsed)
             elif isinstance(parsed, UserIntent):
                 intent = parsed

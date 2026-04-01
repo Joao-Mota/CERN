@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from unittest import result
+import time
 
 from lc_agent import NetworkModifier
 from lc_agent.runnable_network import RunnableNetwork
@@ -88,22 +89,36 @@ class CERNToolModifier(NetworkModifier):
             return
         if not hasattr(node.outputs, "content"):
             return
+        
+        t0 = time.perf_counter()
+        print(f"[TIMING] on_post_invoke_async:start user={self._get_latest_user_text(network)!r}")
 
         children = network.get_children(node)
         if children:
             print(f"[CERNToolModifier] node already has {len(children)} child(ren) - continuing anyway")
 
-        if self._maybe_handle_pending_followup(network, node):
+        print(f"[TIMING] after children check: {time.perf_counter() - t0:.3f}s")
+
+        t_pending = time.perf_counter()
+        handled_pending = self._maybe_handle_pending_followup(network, node)
+        print(f"[TIMING] pending_followup took {time.perf_counter() - t_pending:.3f}s handled={handled_pending}")
+        if handled_pending:
+            print(f"[TIMING] TOTAL handled by pending_followup: {time.perf_counter() - t0:.3f}s")
             return
 
         if self._short_circuit_fired:
             print("[CERNToolModifier] short-circuit lock active - suppressing further dispatch")
             return
         
+        print(f"[TIMING] after short_circuit check: {time.perf_counter() - t0:.3f}s")
+        
         print(f"[pending-followup] pending={self._get_pending_resolution()}")
         print(f"[pending-followup] short_circuit={self._short_circuit_fired}")
 
         user_text = self._get_latest_user_text(network).strip().lower().rstrip(".")
+
+        t_direct = time.perf_counter()
+        print(f"[TIMING] direct command stage took {time.perf_counter() - t_direct:.3f}s")
 
         direct_tool = self.DIRECT_COMMANDS.get(user_text)
         if direct_tool and self._ops:
@@ -126,18 +141,34 @@ class CERNToolModifier(NetworkModifier):
 
             self._short_circuit_fired = True
             self._set_node_reply(node, reply_text, network)
+
+            print(f"[TIMING] TOTAL handled by direct dispatch: {time.perf_counter() - t0:.3f}s")
             return
 
-        if self._maybe_handle_semantic_intent(network, node):
-            return
-
+        t_tools = time.perf_counter()
         tool_calls = getattr(node.outputs, "tool_calls", None) or []
+        print(f"[TIMING] tool_calls inspection took {time.perf_counter() - t_tools:.3f}s count={len(tool_calls)}")
         if tool_calls:
             print(f"[structured-tool-call] bypassing semantic path: {tool_calls}")
+            t_dispatch = time.perf_counter()
             self._process_structured_tool_call(network, node, tool_calls[0])
+            print(f"[TIMING] structured tool dispatch took {time.perf_counter() - t_dispatch:.3f}s")
+            print(f"[TIMING] TOTAL handled by structured tool path: {time.perf_counter() - t0:.3f}s")
             return
 
-        if self._maybe_handle_implicit_user_intent(network, node):
+        # Only use the separate semantic classifier if the main model did not emit a tool call.
+        t_sem = time.perf_counter()
+        handled_semantic = self._maybe_handle_semantic_intent(network, node)
+        print(f"[TIMING] semantic_intent took {time.perf_counter() - t_sem:.3f}s handled={handled_semantic}")
+        if handled_semantic:
+            print(f"[TIMING] TOTAL handled by semantic_intent: {time.perf_counter() - t0:.3f}s")
+            return
+
+        t_implicit = time.perf_counter()
+        handled_implicit = self._maybe_handle_implicit_user_intent(network, node)
+        print(f"[TIMING] implicit_intent took {time.perf_counter() - t_implicit:.3f}s handled={handled_implicit}")
+        print(f"[TIMING] TOTAL on_post_invoke_async end: {time.perf_counter() - t0:.3f}s")
+        if handled_implicit:
             return
 
     def _set_node_reply(self, node: RunnableNode, reply_text: str, network: RunnableNetwork | None = None):
@@ -368,7 +399,17 @@ class CERNToolModifier(NetworkModifier):
         return False
     
     def _maybe_handle_semantic_intent(self, network, node) -> bool:
+
+        # Fallback only: if the main model already produced a tool call,
+        # do not spend another LLM round-trip on semantic classification.
+        tool_calls = getattr(node.outputs, "tool_calls", None) or []
+        if tool_calls:
+            return False
+
         print(f"[semantic-intent] entered for: {self._get_latest_user_text(network)!r}")
+        t_sem = time.perf_counter()
+        print(f"[TIMING] _maybe_handle_semantic_intent:start")
+
         if not self._ops:
             return False
 
@@ -396,27 +437,33 @@ class CERNToolModifier(NetworkModifier):
                     return False
 
                 self._process_result(network, node, "selection_context_parent", {}, result)
+                print(f"[TIMING] _maybe_handle_semantic_intent:end total={time.perf_counter() - t_sem:.3f}s")
                 return True
 
             if any(kw in lowered for kw in ("hide", "show only", "isolate", "only")):
                 result = self._ops.dispatch("cern.scene.hide_except_selected", {})
                 self._process_result(network, node, "cern.scene.hide_except_selected", {}, result)
+                print(f"[TIMING] _maybe_handle_semantic_intent:end total={time.perf_counter() - t_sem:.3f}s")
                 return True
 
             if "ghost" in lowered:
                 result = self._ops.dispatch("cern.scene.ghost_except_selected", {})
                 self._process_result(network, node, "cern.scene.ghost_except_selected", {}, result)
+                print(f"[TIMING] _maybe_handle_semantic_intent:end total={time.perf_counter() - t_sem:.3f}s")
                 return True
 
             if any(kw in lowered for kw in ("focus", "zoom", "frame", "center", "look at", "go to")):
                 result = self._ops.dispatch("cern.scene.focus_selected", {})
                 self._process_result(network, node, "cern.scene.focus_selected", {}, result)
+                print(f"[TIMING] _maybe_handle_semantic_intent:end total={time.perf_counter() - t_sem:.3f}s")
                 return True
 
         if not self._intent_classifier:
             return False
 
+        t_cls = time.perf_counter()
         intent = self._intent_classifier.classify(user_text)
+        print(f"[TIMING] intent_classifier.classify took {time.perf_counter() - t_cls:.3f}s intent={intent}")
 
         print(
             f"[semantic-intent] text={user_text!r} "
@@ -645,12 +692,11 @@ class CERNToolModifier(NetworkModifier):
         if classification == "broad_actionable":
             base = (
                 f"I found {count} matches for '{query}' and applied the action to all of them. "
-                f"You can narrow by type, sector, or parent assembly if you want a smaller set."
             )
         else:
             base = (
                 f"I found {count} matches for '{query}'. "
-                f"Do you want me to apply this to all of them, or narrow by type, sector, or parent assembly?"
+                f"Do you want me to apply this to all of them, or youu prefer to be more specific?"
             )
 
         if hints:
@@ -736,7 +782,12 @@ class CERNToolModifier(NetworkModifier):
 
         elif name == "cern.scene.select":
             target = self._extract_query_from_args(args)
-            if target:
+            if not affected and not touched:
+                if target:
+                    reply_text = f"I couldn't find any objects matching '{target}'."
+                else:
+                    reply_text = "I couldn't find any matching objects to select."
+            elif target:
                 reply_text = f"Done - I selected {target}."
             elif isinstance(touched, int) and touched > 0:
                 reply_text = f"Done - I selected {touched} object(s)."
@@ -766,10 +817,15 @@ class CERNToolModifier(NetworkModifier):
         self._set_node_reply(node, reply_text, network)
 
     def _process_structured_tool_call(self, network: RunnableNetwork, node: RunnableNode, tool_call: dict):
+        t0 = time.perf_counter()
+        print(f"[TIMING] _process_structured_tool_call:start tool_call={tool_call}")
+
         name = tool_call.get("name")
         args = tool_call.get("args", {}) or {}
 
+        t_nested = time.perf_counter()
         args = self._resolve_nested_args(args, tool_name=name)
+        print(f"[TIMING] nested arg resolution took {time.perf_counter() - t_nested:.3f}s")
 
         nested = self._find_nested_resolver_result(args)
         if nested:
@@ -803,7 +859,9 @@ class CERNToolModifier(NetworkModifier):
         print(f"[CERNToolModifier] structured dispatch: {name}({args})")
 
         if self._ops and self._ops.can_handle(name):
+            t_dispatch = time.perf_counter()
             result = self._ops.dispatch(name, args)
+            print(f"[TIMING] ops.dispatch({name}) took {time.perf_counter() - t_dispatch:.3f}s")
             self._maybe_seed_selection_for_relational_followup(network, name, result)
         else:
             result = {
@@ -813,7 +871,10 @@ class CERNToolModifier(NetworkModifier):
                 "meta": {"tool": name},
             }
 
+        t_result = time.perf_counter()
         self._process_result(network, node, name, args, result)
+        print(f"[TIMING] _process_result took {time.perf_counter() - t_result:.3f}s")
+        print(f"[TIMING] _process_structured_tool_call total {time.perf_counter() - t0:.3f}s")
 
     def _process_fallback_tool_call(self, network: RunnableNetwork, node: RunnableNode, parsed: dict):
         name = parsed.get("name")

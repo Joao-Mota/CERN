@@ -27,6 +27,7 @@ TREE_STYLE = {
     },
 }
 
+
 def _prim_name(path: str) -> str:
     if not path:
         return ""
@@ -217,6 +218,7 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
 
     return roots
 
+
 class HierarchyDelegate(ui.AbstractItemDelegate):
     def __init__(self):
         super().__init__()
@@ -268,11 +270,13 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
     def clear_cached_widgets(self):
         self._widgets_by_path.clear()
 
+
 class HierarchyWindow:
     def __init__(self, title="CERN Hierarchy"):
         self._search_results = []
         self._selected_result_path = None
         self._syncing_tree_from_scene = False
+        self._syncing_scene_from_tree = False
 
         self._window = ui.Window(title, width=420, height=760)
 
@@ -375,9 +379,18 @@ class HierarchyWindow:
         else:
             self._counts_label.text = f"{len(items)} items"
 
-    def _set_usd_selection(self, paths):
+    def _set_usd_selection(self, paths, from_tree: bool = False):
         ctx = omni.usd.get_context()
-        if ctx and ctx.get_selection():
+        if not ctx or not ctx.get_selection():
+            return
+
+        if from_tree:
+            self._syncing_scene_from_tree = True
+            try:
+                ctx.get_selection().set_selected_prim_paths(paths, True)
+            finally:
+                self._syncing_scene_from_tree = False
+        else:
             ctx.get_selection().set_selected_prim_paths(paths, True)
 
     def _find_best_tree_path(self, prim_path: str):
@@ -402,6 +415,9 @@ class HierarchyWindow:
             self._tree.set_expanded(item, True, False)
 
     def _sync_tree_from_scene_selection(self):
+        if self._syncing_scene_from_tree:
+            return
+
         ctx = omni.usd.get_context()
         if not ctx:
             return
@@ -461,20 +477,17 @@ class HierarchyWindow:
             self._tree.clear_selection()
             self._tree.toggle_selection(item)
         except Exception:
-            # If TreeView selection fails for any reason, still keep USD selection in sync below.
             pass
 
     def _scroll_tree_to_path(self, prim_path: str):
         asyncio.ensure_future(self._scroll_tree_to_path_async(prim_path))
 
     async def _scroll_tree_to_path_async(self, prim_path: str):
-        # Force visible widgets to rebuild after expansion/filter changes
         try:
             self._tree.dirty_widgets()
         except Exception:
             pass
 
-        # Wait for UI to rebuild expanded rows
         await omni.kit.app.get_app().next_update_async()
         await omni.kit.app.get_app().next_update_async()
 
@@ -483,7 +496,7 @@ class HierarchyWindow:
             return
 
         try:
-            row_widget.scroll_here_y(0.3)
+            row_widget.scroll_here_y(0.5)
         except Exception:
             pass
 
@@ -508,16 +521,13 @@ class HierarchyWindow:
 
         self._apply_search_filter(results)
 
-        # Important: since the filtered tree already contains only matched items + ancestors,
-        # expanding all nodes gives exactly the "open until search results" behavior.
         self._tree.keep_expanded = bool(matched_paths)
 
-        # If only one result, select it in the tree and in USD
         if len(matched_paths) == 1:
             selected_prim_path = matched_paths[0]
             self._selected_result_path = selected_prim_path
             self._select_tree_item_for_path(selected_prim_path)
-            self._set_usd_selection([selected_prim_path])
+            self._set_usd_selection([selected_prim_path], from_tree=True)
 
         classification = result.get("classification")
 
@@ -595,4 +605,4 @@ class HierarchyWindow:
             return
 
         self._selected_result_path = paths[0]
-        self._set_usd_selection(paths)
+        self._set_usd_selection(paths, from_tree=True)

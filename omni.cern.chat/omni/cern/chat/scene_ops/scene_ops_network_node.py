@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from lc_agent import NetworkNode, get_chat_model_registry
 from langchain_core.tools import StructuredTool
@@ -123,13 +124,21 @@ class CERNSceneOpsNetworkNode(NetworkNode):
         return tools
 
     def _pre_invoke_network(self):
+
+        t0 = time.perf_counter()
+        print("[TIMING] _pre_invoke_network:start")
+
         super()._pre_invoke_network()
         self.add_modifier(CERNSceneOpsPromoteLastNodeModifier())
+
+        print(f"[TIMING] _pre_invoke_network: after super/add_modifier {time.perf_counter() - t0:.3f}s")
 
         print(f"[NODE pre] id={id(self)} pending={self._pending_resolution_state}")
 
         ops = self._get_ops()
         tools = self._get_cern_tools(ops)
+
+        print(f"[TIMING] _pre_invoke_network: ops+tools ready {time.perf_counter() - t0:.3f}s tools={len(tools)}")
 
         if not tools:
             print("[CERNSceneOpsNetworkNode] no tools available, skipping tool binding")
@@ -137,6 +146,8 @@ class CERNSceneOpsNetworkNode(NetworkNode):
 
         registry = get_chat_model_registry()
         base_model = registry.get_model(CERN_TOOL_MODEL)
+
+        print(f"[TIMING] _pre_invoke_network: base model lookup {time.perf_counter() - t0:.3f}s base_model={base_model is not None}")
 
         if base_model is None:
             existing = registry.get_model("nvidia/usdcode-llama-3.1-70b-instruct")
@@ -160,14 +171,18 @@ class CERNSceneOpsNetworkNode(NetworkNode):
         self._cern_tool_modifier = CERNToolModifier(ops, owner_node=self, llm=base_model)
         self.add_modifier(self._cern_tool_modifier)
 
+        print(f"[TIMING] _pre_invoke_network: modifier setup {time.perf_counter() - t0:.3f}s")
+
         print(f"[CERNSceneOpsNetworkNode] modifier created: {self._cern_tool_modifier}")
         print(f"[CERNSceneOpsNetworkNode] modifier classifier: {getattr(self._cern_tool_modifier, '_intent_classifier', None)}")
 
         chat_agent = base_model.bind_tools(tools=tools)
+        print(f"[TIMING] _pre_invoke_network: bind_tools {time.perf_counter() - t0:.3f}s")
         self._cern_chat_agent_name = f"{CERN_TOOL_MODEL}_cern_tools"
         registry.register(self._cern_chat_agent_name, chat_agent, hidden=True)
         self.chat_model_name = self._cern_chat_agent_name
 
+        print(f"[TIMING] _pre_invoke_network: total {time.perf_counter() - t0:.3f}s")
         print(f"[CERNSceneOpsNetworkNode] bound {len(tools)} cern tools to {CERN_TOOL_MODEL}")
 
     def _post_invoke_network(self):

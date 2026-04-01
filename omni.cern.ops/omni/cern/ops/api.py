@@ -4,6 +4,7 @@ import omni.usd
 import carb.settings
 import os
 import re
+import time
 import difflib
 import inspect
 from .catalog.builder import build_catalog_from_stage
@@ -11,31 +12,10 @@ from .catalog.io import load_catalog_json, save_catalog_json
 from .catalog.extract import tokenize
 from . import state as ops_state
 from .paths import current_catalog_path, snapshot_catalog_path
-from .scene import (
-    select_prim_paths,
-    hide_except,
-    reset_view,
-    scene_undo,
-    scene_redo,
-    focus_on,
-    set_camera_animation_enabled,
-    get_camera_animation_enabled,
-)
-from .worksets import (
-    list_worksets,
-    save_workset,
-    load_workset,
-    delete_workset,
-)
+from .scene import (select_prim_paths,hide_except,reset_view,scene_undo as scene_undo_op,scene_redo as scene_redo_op,focus_on,set_camera_animation_enabled,get_camera_animation_enabled,)
+from .worksets import (list_worksets,save_workset,load_workset,delete_workset,)
 
-from .task_csv_service import (
-    load_task_csv,
-    rebuild_task_matches,
-    clear_task_csv_index,
-    is_task_csv_index_ready,
-    get_tasks_for_layout_name,
-    get_task_csv_stats,
-)
+from .task_csv_service import (load_task_csv,rebuild_task_matches,clear_task_csv_index,is_task_csv_index_ready,get_tasks_for_layout_name,get_task_csv_stats,)
 
 SEARCHABLE_TEXT_FIELDS = [
     "document_number",
@@ -48,9 +28,29 @@ SEARCHABLE_TEXT_FIELDS = [
     "layout_machine",
     "layout_description",
     "layout_detail_description",
-    "layout_machine",
+    "element_description",
     "element_layout_name",
+    "element_layout_type_name",
+    "element_machine",
 ]
+
+FIELD_WEIGHTS = {
+    "document_number": 8.0,
+    "plm_id": 8.0,
+    "layout_doc_number": 7.0,
+    "definition": 5.0,
+    "layout_name": 4.5,
+    "element_layout_name": 4.5,
+    "cern_drawing_reference": 3.5,
+    "layout_type_name": 2.5,
+    "element_layout_type_name": 2.5,
+    "layout_machine": 2.5,
+    "element_machine": 2.5,
+    "layout_description": 2.0,
+    "layout_detail_description": 2.0,
+    "element_description": 2.0,
+}
+
 SETTINGS_PREFIX = "/omni/cern/ops"
 _CATALOG_CACHE: Dict[str, Any] = {"path": None, "data": None}
 _SEARCH_INDEX_CACHE = {}
@@ -159,7 +159,7 @@ class CernOpsAPI:
                         "type": "object",
                         "properties": {
                             "query": {"type": "string"},
-                            "max_results": {"type": "integer", "default": 50},
+                            "max_results": {"type": "integer", "default": None},
                             "action_intent": {"type": "string", "description": "Optional intended action such as select, hide_except, ghost_except, or focus so broad-result handling can stay deterministic but intent-aware."},
                         },
                         "required": ["query"],
@@ -180,7 +180,7 @@ class CernOpsAPI:
                         "type": "object",
                         "properties": {
                             "query": {"type": "string"},
-                            "max_results": {"type": "integer", "default": 20},
+                            "max_results": {"type": "integer", "default": None},
                             "action_intent": {"type": "string", "description": "Optional intended action such as select, find, highlight, hide_except, ghost_except, or focus."},
                         },
                         "required": ["query"],
@@ -479,8 +479,18 @@ class CernOpsAPI:
         return name in self._tools
 
     def dispatch(self, name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        print(f"[TIMING] CernOpsAPI.dispatch:start name={name} args={arguments}")
+
         raw = self.call(name, **(arguments or {}))
-        return self._normalize_tool_result(name, raw)
+        print(f"[TIMING] CernOpsAPI.call took {time.perf_counter() - t0:.3f}s for {name}")
+
+        t1 = time.perf_counter()
+        normalized = self._normalize_tool_result(name, raw)
+        print(f"[TIMING] normalize_tool_result took {time.perf_counter() - t1:.3f}s for {name}")
+        print(f"[TIMING] CernOpsAPI.dispatch:TOTAL {time.perf_counter() - t0:.3f}s for {name}")
+
+        return normalized
 
     _RESOLVER_TOOLS = frozenset({
         "cern.resolve.document_number",
@@ -608,7 +618,7 @@ class CernOpsAPI:
     def resolve_targets_tool(
         self,
         query: str,
-        max_results: int = 50,
+        max_results: int | None = None,
         action_intent: str | None = None,
     ) -> Dict[str, Any]:
         return resolve_targets(query, max_results=max_results, action_intent=action_intent)
@@ -723,16 +733,21 @@ class CernOpsAPI:
         return reset_view()
 
     def scene_undo(self) -> Dict[str, Any]:
-        return scene_undo()
+        return scene_undo_op()
 
     def scene_redo(self) -> Dict[str, Any]:
-        return scene_redo()
+        return scene_redo_op()
 
     def scene_focus_on(self, prim_paths: List[str]) -> Dict[str, Any]:
         return focus_on(prim_paths)
 
-    def scene_search_text(self, query: str, max_results: int) -> Dict[str, Any]:
-        return search_text(query, max_results=max_results)
+    def scene_search_text(
+        self,
+        query: str,
+        max_results: int | None = None,
+        action_intent: str | None = None,
+    ) -> Dict[str, Any]:
+        return search_text(query, max_results=max_results, action_intent=action_intent)
 
     # worksets
     def workset_save(self, name: str, description: str = "", source_query: Optional[str] = None) -> Dict[str, Any]:
@@ -923,6 +938,8 @@ def rebuild_catalog_for_stage(build_mode: Optional[str] = None) -> Dict[str, Any
         print(f"[omni.cern.ops] Warning: failed to save snapshot catalog: {e}")
 
     _CATALOG_CACHE.update({"path": current_path, "data": catalog})
+    _SEARCH_INDEX_CACHE.clear()
+    _SEARCH_RESULT_CACHE.clear()
 
     print(f"[omni.cern.ops] Catalog saved (current):  {current_path}")
     print(f"[omni.cern.ops] Catalog saved (snapshot): {snap_path}")
@@ -1005,7 +1022,7 @@ def _coerce_keep_paths_to_real_prim_paths(keep_paths) -> List[str]:
             resolved.append(candidate)
             continue
 
-        r = resolve_targets(candidate, max_results=50)
+        r = resolve_targets(candidate, max_results=None)
         resolved.extend(r.get("affected_paths", []))
 
     out = []
@@ -1016,7 +1033,10 @@ def _coerce_keep_paths_to_real_prim_paths(keep_paths) -> List[str]:
             out.append(p)
     return out
 
-def resolve_targets(query: str, max_results: int = 50, action_intent: str | None = None) -> Dict[str, Any]:
+def resolve_targets(query: str, max_results: int | None = None, action_intent: str | None = None) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    print(f"[TIMING] resolve_targets:start query={query!r} action_intent={action_intent!r}")
+
     query = (query or "").strip()
     if not query:
         return {
@@ -1033,6 +1053,7 @@ def resolve_targets(query: str, max_results: int = 50, action_intent: str | None
     if m:
         document_number = m.group(0)
         r = resolve_document_number(document_number)
+        print(f"[TIMING] resolve_targets:document_number branch took {time.perf_counter() - t0:.3f}s")
         return {
             "ok": r.get("ok", False),
             "query": query,
@@ -1045,7 +1066,9 @@ def resolve_targets(query: str, max_results: int = 50, action_intent: str | None
             "warnings": [] if r.get("prim_paths") else [f"No matches found for document number {document_number}."],
         }
 
+    t_search = time.perf_counter()
     r = search_text(query, max_results=max_results, action_intent=action_intent)
+    print(f"[TIMING] resolve_targets:search_text took {time.perf_counter() - t_search:.3f}s")
 
     print("[resolve_targets]", {
         "query": query,
@@ -1082,37 +1105,124 @@ def resolve_targets(query: str, max_results: int = 50, action_intent: str | None
 # Search
 
 def _catalog_cache_key(cat: Dict[str, Any]) -> str:
-    items = cat.get("items", [])
-    return str(len(items))
+    meta = cat.get("meta", {})
+    return "|".join([
+        str(meta.get("usd_root_identifier", "")),
+        str(meta.get("built_at", "")),
+        str(meta.get("catalog_version", "")),
+        str(len(cat.get("items", []))),
+    ])
 
 
 def _build_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
-    items = cat.get("items", [])
+    if cat.get("search_index"):
+        return _hydrate_search_index(cat)
+    return _build_legacy_search_index(cat)
 
-    indexed_items = []
-    token_to_item_ids = {}
+
+def _hydrate_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
+    items = cat.get("items", [])
+    search = cat.get("search_index", {})
+    exact_indexes = cat.get("index", {})
+
+    item_search_texts: List[Dict[str, str]] = []
+    for item in items:
+        item_search_texts.append({
+            field: _norm_text(str(item.get(field) or ""))
+            for field in SEARCHABLE_TEXT_FIELDS
+        })
+
+    token_to_id = {
+        str(tok): int(tok_id)
+        for tok, tok_id in (search.get("token_to_id") or {}).items()
+    }
+    id_to_token = {tok_id: tok for tok, tok_id in token_to_id.items()}
+
+    postings = {
+        int(tok_id): set(item_ids)
+        for tok_id, item_ids in (search.get("postings") or {}).items()
+    }
+
+    df = {
+        int(tok_id): int(freq)
+        for tok_id, freq in (search.get("df") or {}).items()
+    }
+
+    item_token_ids = [
+        [int(tok_id) for tok_id in token_ids]
+        for token_ids in (search.get("item_token_ids") or [])
+    ]
+    item_group_labels = list(search.get("item_group_labels") or [])
+    item_depths = list(search.get("item_depths") or [])
+
+    return {
+        "raw_items": items,
+        "token_to_id": token_to_id,
+        "id_to_token": id_to_token,
+        "postings": postings,
+        "df": df,
+        "item_token_ids": item_token_ids,
+        "item_group_labels": item_group_labels,
+        "item_depths": item_depths,
+        "exact_indexes": exact_indexes,
+        "item_search_texts": item_search_texts,
+    }
+
+
+def _build_legacy_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
+    items = cat.get("items", [])
+    token_to_id: Dict[str, int] = {}
+    postings: Dict[int, set[int]] = {}
+    item_token_ids: List[List[int]] = []
+    item_group_labels: List[str] = []
+    item_depths: List[int] = []
+    item_search_texts: List[Dict[str, str]] = []
 
     for idx, item in enumerate(items):
         fields = [str(item.get(f) or "") for f in SEARCHABLE_TEXT_FIELDS]
         searchable_text = _norm_text(" ".join(fields))
 
+        item_search_texts.append({
+            field: _norm_text(str(item.get(field) or ""))
+            for field in SEARCHABLE_TEXT_FIELDS
+        })
+
         item_tokens = set(tokenize(searchable_text))
-        extra_tokens = set(item.get("tokens", []) or [])
-        item_tokens |= set(_norm_text(t) for t in extra_tokens if t)
+        item_tokens = {_norm_text(t) for t in item_tokens if _norm_text(t)}
 
-        indexed_item = {
-            "item": item,
-            "searchable_text": searchable_text,
-            "tokens": item_tokens,
-        }
-        indexed_items.append(indexed_item)
+        token_ids: List[int] = []
+        for tok in sorted(item_tokens):
+            tok_id = token_to_id.setdefault(tok, len(token_to_id))
+            token_ids.append(tok_id)
+            postings.setdefault(tok_id, set()).add(idx)
 
-        for tok in item_tokens:
-            token_to_item_ids.setdefault(tok, set()).add(idx)
+        item_token_ids.append(token_ids)
+        item_group_labels.append(
+            str(
+                item.get("definition")
+                or item.get("layout_name")
+                or item.get("element_layout_name")
+                or item.get("document_number")
+                or item.get("layout_doc_number")
+                or item.get("plm_id")
+                or "Unnamed"
+            )
+        )
+        item_depths.append(str(item.get("prim_path") or "").count("/"))
+
+    df = {tok_id: len(item_ids) for tok_id, item_ids in postings.items()}
 
     return {
-        "items": indexed_items,
-        "token_to_item_ids": token_to_item_ids,
+        "raw_items": items,
+        "token_to_id": token_to_id,
+        "id_to_token": {v: k for k, v in token_to_id.items()},
+        "postings": postings,
+        "df": df,
+        "item_token_ids": item_token_ids,
+        "item_group_labels": item_group_labels,
+        "item_depths": item_depths,
+        "exact_indexes": cat.get("index", {}),
+        "item_search_texts": item_search_texts,
     }
 
 
@@ -1127,62 +1237,214 @@ def _get_search_index(cat: Dict[str, Any]) -> Dict[str, Any]:
     _SEARCH_INDEX_CACHE[key] = idx
     return idx
 
+
 def _prune_descendant_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    paths = [r["prim_path"] for r in results if r.get("prim_path")]
-    kept = []
+    ordered = sorted(
+        (r for r in results if r.get("prim_path")),
+        key=lambda r: (r["prim_path"].count("/"), r["prim_path"])
+    )
 
-    for r in results:
-        p = r.get("prim_path")
-        if not p:
+    kept: List[Dict[str, Any]] = []
+    kept_paths: List[str] = []
+
+    for r in ordered:
+        p = r["prim_path"]
+        if any(p.startswith(parent + "/") for parent in kept_paths):
             continue
-
-        is_descendant = any(other != p and p.startswith(other + "/") for other in paths)
-        if not is_descendant:
-            kept.append(r)
+        kept.append(r)
+        kept_paths.append(p)
 
     return kept
 
+
 def _norm_text(s: str) -> str:
     return " ".join((s or "").lower().replace("-", " ").replace("_", " ").split())
+
+def _expand_query_tokens(q_tokens: List[str]) -> List[str]:
+    out: List[str] = []
+    seen = set()
+
+    def add(tok: str):
+        tok = _norm_text(tok)
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+
+    for tok in q_tokens:
+        add(tok)
+
+        # simple plural/singular normalization
+        if tok.endswith("ies") and len(tok) > 4:
+            add(tok[:-3] + "y")
+        elif tok.endswith("es") and len(tok) > 4:
+            add(tok[:-2])
+        elif tok.endswith("s") and len(tok) > 3:
+            add(tok[:-1])
+
+    return out
 
 
 def _fuzzy_ratio(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, _norm_text(a), _norm_text(b)).ratio()
 
 
-def _best_token_similarity(query_tokens, item_tokens) -> float:
-    if not query_tokens or not item_tokens:
-        return 0.0
+def _correct_query_tokens(q_tokens: List[str], token_to_id: Dict[str, int]) -> List[str]:
+    vocab = list(token_to_id.keys())
+    out: List[str] = []
+    seen = set()
 
-    total = 0.0
-    for qt in query_tokens:
-        best = 0.0
-        for it in item_tokens:
-            sim = _fuzzy_ratio(qt, it)
-            if sim > best:
-                best = sim
-        total += best
+    for qt in q_tokens:
+        if qt in token_to_id:
+            if qt not in seen:
+                out.append(qt)
+                seen.add(qt)
+            continue
 
-    return total / len(query_tokens)
+        for cand in difflib.get_close_matches(qt, vocab, n=2, cutoff=0.88):
+            if cand not in seen:
+                out.append(cand)
+                seen.add(cand)
+
+    return out
 
 
-def _phrase_similarity(query: str, item: Dict[str, Any]) -> float:
-    fields = []
-    for f in SEARCHABLE_TEXT_FIELDS:
-        v = item.get(f)
-        if v:
-            fields.append(str(v))
+def _reduce_candidates(
+    candidate_ids: set[int],
+    matched_token_ids: List[int],
+    postings: Dict[int, set[int]],
+) -> set[int]:
+    if not matched_token_ids:
+        return candidate_ids
 
-    if not fields:
-        return 0.0
+    rare_first = sorted(matched_token_ids, key=lambda tid: len(postings.get(tid, ())))
+    reduced = set(candidate_ids)
 
-    q = _norm_text(query)
-    best = 0.0
-    for field in fields:
-        sim = _fuzzy_ratio(q, field)
-        if sim > best:
-            best = sim
-    return best
+    for tid in rare_first[:2]:
+        reduced &= postings.get(tid, set())
+
+    if reduced:
+        return reduced
+
+    reduced = set()
+    for tid in rare_first[:2]:
+        reduced |= (postings.get(tid, set()) & candidate_ids)
+
+    return reduced or candidate_ids
+
+
+def _score_candidate(
+    item: Dict[str, Any],
+    item_search_text: Dict[str, str],
+    q_tokens: List[str],
+    token_to_id: Dict[str, int],
+    df: Dict[int, int],
+) -> float:
+    score = 0.0
+
+    for field, weight in FIELD_WEIGHTS.items():
+        if not isinstance(weight, (int, float)):
+            continue
+
+        text = item_search_text.get(field, "")
+        if not text:
+            continue
+
+        for qt in q_tokens:
+            if not qt:
+                continue
+            if qt in text:
+                tok_id = token_to_id.get(qt)
+                df_val = 1
+                if tok_id is not None:
+                    try:
+                        df_val = int(df.get(tok_id, 1))
+                    except Exception:
+                        df_val = 1
+                if df_val <= 0:
+                    df_val = 1
+
+                rarity_bonus = 1.0 / df_val
+                score += float(weight) * (1.0 + 5.0 * rarity_bonus)
+
+    qnorm = _norm_text(" ".join(q_tokens))
+    if qnorm:
+        if qnorm == _norm_text(str(item.get("document_number") or "")):
+            score += 50.0
+        if qnorm == _norm_text(str(item.get("plm_id") or "")):
+            score += 50.0
+        if qnorm == _norm_text(str(item.get("layout_doc_number") or "")):
+            score += 40.0
+        if qnorm == _norm_text(str(item.get("layout_name") or "")):
+            score += 35.0
+        if qnorm == _norm_text(str(item.get("element_layout_name") or "")):
+            score += 35.0
+
+    return float(score)
+
+def _try_exact_identifier_match(cat: Dict[str, Any], query: str) -> Optional[Dict[str, Any]]:
+    items = cat.get("items", [])
+    idx = cat.get("index", {})
+
+    exact_maps = [
+        idx.get("by_document_number", {}),
+        idx.get("by_plm_id", {}),
+        idx.get("by_layout_doc_number", {}),
+        idx.get("by_layout_name_exact", {}),
+        idx.get("by_element_layout_name_exact", {}),
+    ]
+
+    raw_query = (query or "").strip()
+    normalized_query = _norm_text(raw_query)
+
+    probe_values = [
+        raw_query,
+        normalized_query,
+        raw_query.upper(),
+        raw_query.lower(),
+        normalized_query.upper(),
+        normalized_query.lower(),
+    ]
+
+    for mp in exact_maps:
+        for probe in probe_values:
+            item_ids = mp.get(probe)
+            if not item_ids:
+                continue
+
+            results = []
+            for i in item_ids:
+                item = items[i]
+                results.append({
+                    "prim_path": item["prim_path"],
+                    "score": 100.0,
+                    **{f: item.get(f) for f in SEARCHABLE_TEXT_FIELDS},
+                    "parent_path": item.get("parent_path"),
+                })
+
+            results = _prune_descendant_results(results)
+            affected_paths = [r["prim_path"] for r in results]
+
+            return {
+                "ok": True,
+                "query": raw_query,
+                "count": len(results),
+                "results": results,
+                "affected_paths": affected_paths,
+                "requires_clarification": False,
+                "clarification_prompt": None,
+                "clarification_text": None,
+                "candidate_groups": [],
+                "recommended_action": "select_or_apply" if affected_paths else "none",
+                "suggestion": None,
+                "classification": "clear" if affected_paths else "none",
+                "broad_query": False,
+                "narrowing_hints": [],
+                "match_count": len(affected_paths),
+                "broad_scope": "clear" if affected_paths else "none",
+                "safe_to_apply": bool(affected_paths),
+            }
+
+    return None
 
 def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]:
     q = (query or "").strip()
@@ -1328,192 +1590,242 @@ def _classify_search_result(
         "safe_to_apply": True,
     }
 
-def search_text(query: str, max_results: int | None = None, action_intent: str | None = None) -> Dict[str, Any]:
+def search_text(
+    query: str,
+    max_results: int | None = None,
+    action_intent: str | None = None,
+) -> Dict[str, Any]:
+    
+    t0 = time.perf_counter()
+    print(f"[TIMING] search_text:start query={query!r} action_intent={action_intent!r} max_results={max_results}")
+    
+    query = (query or "").strip()
+
+    if max_results is not None:
+        try:
+            max_results = int(max_results)
+        except Exception:
+            max_results = None
+
+        if max_results <= 0:
+            max_results = None
+
+    if not query:
+        return {
+            "ok": False,
+            "query": query,
+            "count": 0,
+            "results": [],
+            "affected_paths": [],
+            "requires_clarification": False,
+            "clarification_prompt": None,
+            "clarification_text": None,
+            "candidate_groups": [],
+            "recommended_action": "none",
+            "suggestion": None,
+            "classification": "none",
+            "broad_query": False,
+            "narrowing_hints": [],
+            "match_count": 0,
+            "broad_scope": "none",
+            "safe_to_apply": False,
+        }
+
     cat = load_catalog_for_stage()
     if not cat:
-        return {"ok": False, "error": "no_catalog", "results": []}
+        return {
+            "ok": False,
+            "query": query,
+            "error": "no_catalog",
+            "count": 0,
+            "results": [],
+            "affected_paths": [],
+            "requires_clarification": False,
+            "clarification_prompt": None,
+            "clarification_text": None,
+            "candidate_groups": [],
+            "recommended_action": "none",
+            "suggestion": None,
+            "classification": "none",
+            "broad_query": False,
+            "narrowing_hints": [],
+            "match_count": 0,
+            "broad_scope": "none",
+            "safe_to_apply": False,
+        }
+    
+    t_index = time.perf_counter()
+    print(f"[TIMING] search_text:index ready in {t_index - t0:.3f}s")
 
     normalized_query = _norm_text(query)
-    q_tokens = set(tokenize(normalized_query))
-    if not q_tokens:
-        return {"ok": False, "error": "empty_query", "results": []}
 
-    catalog_key = _catalog_cache_key(cat)
-    cache_key = (catalog_key, normalized_query, max_results, (action_intent or "").strip().lower())
-    cached_result = _SEARCH_RESULT_CACHE.get(cache_key)
-    if cached_result is not None:
-        return cached_result
+    exact = _try_exact_identifier_match(cat, normalized_query)
+    if exact is not None:
+        return exact
 
     index = _get_search_index(cat)
-    indexed_items = index["items"]
-    token_to_item_ids = index["token_to_item_ids"]
+    items = index["raw_items"]
+    token_to_id = index["token_to_id"]
+    postings = index["postings"]
+    df = index["df"]
 
-    candidate_ids = set()
+    q_tokens = list(dict.fromkeys(tokenize(normalized_query)))
+    q_tokens = [_norm_text(t) for t in q_tokens if _norm_text(t)]
+    q_tokens = _expand_query_tokens(q_tokens)
 
-    # First pass: exact token hits from the inverted index
+    t_tokens = time.perf_counter()
+    print(f"[TIMING] search_text:tokenization took {t_tokens - t_index:.3f}s q_tokens={q_tokens}")
+
+    matched_token_ids: List[int] = []
+    candidate_ids: set[int] = set()
+
     for qt in q_tokens:
-        ids = token_to_item_ids.get(qt)
-        if ids:
-            candidate_ids |= ids
+        tok_id = token_to_id.get(qt)
+        if tok_id is not None:
+            matched_token_ids.append(tok_id)
+            candidate_ids |= postings.get(tok_id, set())
 
-    # Second pass: fuzzy token lookup against index vocabulary if exact lookup failed
+    corrected_tokens: List[str] = []
+    if not candidate_ids and q_tokens:
+        if len(q_tokens) <= 2 and len(token_to_id) <= 20000:    
+            corrected_tokens = _correct_query_tokens(q_tokens, token_to_id)
+            for qt in corrected_tokens:
+                tok_id = token_to_id.get(qt)
+                if tok_id is not None:
+                    matched_token_ids.append(tok_id)
+                    candidate_ids |= postings.get(tok_id, set())
+
     if not candidate_ids:
-        vocab = list(token_to_item_ids.keys())
-        for qt in q_tokens:
-            for tok in vocab:
-                if _fuzzy_ratio(qt, tok) >= 0.80:
-                    candidate_ids |= token_to_item_ids[tok]
-
-    # Final fallback: if query is very damaged, scan everything
-    if not candidate_ids:
-        candidate_ids = set(range(len(indexed_items)))
-
-    scored = []
-    for idx in candidate_ids:
-        entry = indexed_items[idx]
-        item = entry["item"]
-        item_tokens = entry["tokens"]
-        searchable_text = entry["searchable_text"]
-
-        overlap = len(q_tokens & item_tokens)
-        substring_bonus = sum(1 for t in q_tokens if t in searchable_text)
-
-        fuzzy_token_score = _best_token_similarity(q_tokens, item_tokens)
-        phrase_score = _phrase_similarity(normalized_query, item)
-
-        # exact matches dominate; fuzzy helps recover typos
-        score = (
-            overlap * 3.0
-            + substring_bonus * 1.5
-            + fuzzy_token_score * 2.5
-            + phrase_score * 2.0
-        )
-
-        if score >= 1.8:
-            scored.append((score, item))
-
-    scored.sort(key=lambda x: -x[0])
-
-    top_scored = scored if max_results is None else scored[:max_results]
-    results = [
-        {
-            "prim_path": i["prim_path"],
-            "score": s,
-            **{f: i.get(f) for f in SEARCHABLE_TEXT_FIELDS},
-            "parent_path": i.get("parent_path"),
+        return {
+            "ok": True,
+            "query": query,
+            "count": 0,
+            "results": [],
+            "affected_paths": [],
+            "requires_clarification": False,
+            "clarification_prompt": None,
+            "clarification_text": None,
+            "candidate_groups": [],
+            "recommended_action": "none",
+            "suggestion": f"No strong matches found for '{query}'." if query else None,
+            "classification": "none",
+            "broad_query": False,
+            "narrowing_hints": [],
+            "match_count": 0,
+            "broad_scope": "none",
+            "safe_to_apply": False,
         }
-        for s, i in top_scored
-    ]
 
-    results = _prune_descendant_results(results)
-    affected_paths = [r["prim_path"] for r in results if r.get("prim_path")]
+    if len(candidate_ids) > 200:
+        candidate_ids = _reduce_candidates(candidate_ids, matched_token_ids, postings)
 
-    grouped: Dict[str, Dict[str, Any]] = {}
+    t_candidates = time.perf_counter()
+    print(f"[TIMING] search_text:candidate collection took {t_candidates - t_tokens:.3f}s candidates={len(candidate_ids)}")
+    carb.log_warn(f"[search] query={query!r} q_tokens={q_tokens} candidates={len(candidate_ids)}")
 
-    for s, item in top_scored:
-        label = (
-            item.get("definition")
-            or item.get("layout_name")
-            or item.get("document_number")
-            or item.get("layout_doc_number")
-            or item.get("plm_id")
-            or "Unnamed"
+    scoring_tokens = q_tokens if q_tokens else corrected_tokens
+    item_search_texts = index["item_search_texts"]
+
+    scored: List[tuple[float, int, Dict[str, Any]]] = []
+    for item_idx in candidate_ids:
+        item = items[item_idx]
+        score = _score_candidate(
+            item=item,
+            item_search_text=item_search_texts[item_idx],
+            q_tokens=scoring_tokens,
+            token_to_id=token_to_id,
+            df=df,
         )
 
-        group = grouped.setdefault(
-            label,
-            {
-                "label": label,
-                "count": 0,
-                "top_score": s,
-                "prim_paths": [],
-                "document_numbers": set(),
-                "plm_ids": set(),
-            },
-        )
+        if score <= 0.0:
+            continue
+
+        scored.append((score, item_idx, item))
+
+    scored.sort(key=lambda x: (-x[0], index["item_depths"][x[1]], x[2].get("prim_path", "")))
+
+    t_score = time.perf_counter()
+    print(f"[TIMING] search_text:scoring took {t_score - t_candidates:.3f}s scored={len(scored)}")
+    raw_results: List[Dict[str, Any]] = []
+
+    candidate_cap = None if max_results is None else max_results * 3
+    selected_scored = scored if candidate_cap is None else scored[:candidate_cap]
+
+    for score, item_idx, item in selected_scored:
+        raw_results.append({
+            "prim_path": item["prim_path"],
+            "score": round(score, 6),
+            **{f: item.get(f) for f in SEARCHABLE_TEXT_FIELDS},
+            "parent_path": item.get("parent_path"),
+            "_item_idx": item_idx,
+        })
+
+    raw_results = _prune_descendant_results(raw_results)
+    if max_results is not None:
+        raw_results = raw_results[:max_results]
+
+    candidate_groups_map: Dict[str, Dict[str, Any]] = {}
+
+    for result in raw_results:
+        item_idx = result["_item_idx"]
+        item = items[item_idx]
+
+        if item_idx < len(index["item_group_labels"]):
+            label = index["item_group_labels"][item_idx]
+        else:
+            label = (
+                item.get("definition")
+                or item.get("layout_name")
+                or item.get("element_layout_name")
+                or item.get("document_number")
+                or item.get("layout_doc_number")
+                or item.get("plm_id")
+                or "Unnamed"
+            )
+
+        score_value = result.get("score")
+        if not isinstance(score_value, (int, float)):
+            score_value = 0.0
+
+        group = candidate_groups_map.setdefault(label, {
+            "label": str(label),
+            "count": 0,
+            "paths": [],
+            "top_score": float(score_value),
+        })
 
         group["count"] += 1
-        group["top_score"] = max(group["top_score"], s)
+        group["paths"].append(result["prim_path"])
+        if score_value > group["top_score"]:
+            group["top_score"] = float(score_value)
 
-        if len(group["prim_paths"]) < 5 and item.get("prim_path"):
-            group["prim_paths"].append(item["prim_path"])
+    candidate_groups = sorted(
+        candidate_groups_map.values(),
+        key=lambda g: (-g["top_score"], -g["count"], g["label"])
+    )
 
-        if item.get("document_number"):
-            group["document_numbers"].add(item["document_number"])
-        if item.get("plm_id"):
-            group["plm_ids"].add(item["plm_id"])
+    t_group = time.perf_counter()
+    print(f"[TIMING] search_text:group/classify took {t_group - t_score:.3f}s")
+    print(f"[TIMING] search_text:TOTAL {t_group - t0:.3f}s")
 
-    candidate_groups = []
-    for g in grouped.values():
-        candidate_groups.append(
-            {
-                "label": g["label"],
-                "count": g["count"],
-                "top_score": g["top_score"],
-                "top_paths": g["prim_paths"],
-                "document_numbers": sorted(g["document_numbers"])[:5],
-                "plm_ids": sorted(g["plm_ids"])[:5],
-            }
-        )
+    for r in raw_results:
+        r.pop("_item_idx", None)
 
-    candidate_groups.sort(key=lambda x: (-x["top_score"], -x["count"], x["label"]))
+    classification_info = _classify_search_result(
+        query=query,
+        candidate_groups=candidate_groups,
+        results=raw_results,
+        action_intent=action_intent,
+    )
 
-    classification_info = _classify_search_result(query, candidate_groups, results, action_intent=action_intent)
+    affected_paths = [r["prim_path"] for r in raw_results]
 
-    classification = classification_info["classification"]
-    requires_clarification = classification_info["requires_clarification"]
-    recommended_action = classification_info["recommended_action"]
-    clarification_text = classification_info["clarification_text"]
-    suggestion = classification_info["suggestion"]
-    broad_query = classification_info["broad_query"]
-    narrowing_hints = classification_info["narrowing_hints"]
-    match_count = classification_info["match_count"]
-    broad_scope = classification_info["broad_scope"]
-    safe_to_apply = classification_info["safe_to_apply"]
-
-    clarification_prompt = None
-    if classification == "ambiguous":
-        group_names = [g["label"] for g in candidate_groups[:5]]
-        clarification_prompt = (
-            f"Multiple distinct matches for '{query}': {', '.join(group_names)}. "
-            f"Ask the user which one they mean."
-        )
-    elif classification == "weak_match" and suggestion:
-        clarification_prompt = (
-            f"The query '{query}' weakly matches '{suggestion}'. "
-            f"Ask the user to confirm before applying any action."
-        )
-    elif classification == "broad_confirm":
-        clarification_prompt = (
-            f"The query '{query}' matches many results. Ask whether to apply the action to all matches or narrow by type, sector, or parent assembly."
-        )
-    elif classification == "broad_actionable":
-        clarification_prompt = (
-            f"The query '{query}' matches many results but forms one coherent set. It is safe to apply low-risk actions such as select to all matches."
-        )
-
-    result = {
+    return {
         "ok": True,
         "query": query,
-        "count": len(results),
-        "results": results,
+        "count": len(raw_results),
+        "results": raw_results,
         "affected_paths": affected_paths,
-        "requires_clarification": requires_clarification,
-        "clarification_prompt": clarification_prompt,
-        "clarification_text": clarification_text,
-        "candidate_groups": candidate_groups[:8],
-        "recommended_action": recommended_action,
-        "suggestion": suggestion,
-        "classification": classification,
-        "broad_query": broad_query,
-        "narrowing_hints": narrowing_hints,
-        "match_count": match_count,
-        "broad_scope": broad_scope,
-        "safe_to_apply": safe_to_apply,
+        "candidate_groups": candidate_groups[:10],
+        **classification_info,
     }
-
-    if len(_SEARCH_RESULT_CACHE) > 200:
-        _SEARCH_RESULT_CACHE.clear()
-
-    _SEARCH_RESULT_CACHE[cache_key] = result
-    return result
