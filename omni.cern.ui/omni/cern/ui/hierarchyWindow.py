@@ -1,32 +1,38 @@
 from collections import defaultdict
 import re
+import asyncio
 
+import omni.kit.app
 import omni.ui as ui
 import omni.usd
-import asyncio
-import omni.kit.app
+from pathlib import Path
+from pxr import UsdGeom
 
 from omni.cern.ops import api as ops_api
 from omni.cern.ops import state as ops_state
+from omni.cern.ops.scene.visibility import _apply_visibility_map
 
+_ICONS_DIR = str(Path(__file__).parent / "icons")
 
 EXCLUDED_TYPE_NAMES = {"Mesh", "Scope", "Looks"}
 
 TREE_STYLE = {
     "TreeView:selected": {
-        "background_color": ui.color("#3D5A80"),
+        "background_color": ui.color("#334A66"),
     },
     "TreeView.Item": {
         "margin_height": 1,
-        "margin_width": 6,
-        "font_size": 15,
+        "margin_width": 1,
+        "font_size": 14,
         "color": ui.color("#DADADA"),
     },
     "TreeView.Item:selected": {
         "color": ui.color.white,
     },
+    "Button": {
+        "border_radius": 2,
+    },
 }
-
 
 def _prim_name(path: str) -> str:
     if not path:
@@ -39,21 +45,17 @@ def _parent_path(path: str) -> str | None:
         return None
 
     parent = path.rsplit("/", 1)[0]
-    if not parent:
+    if not parent or parent == path:
         return None
-
-    if parent == path:
-        return None
-
     return parent
 
 
-def make_label(item: dict) -> str:
-    doc = item.get("document_number")
-    definition = item.get("definition") or _prim_name(item.get("prim_path") or "")
-    if doc:
-        return f"{definition} ({doc})"
-    return definition
+def _is_assembly(raw: dict) -> bool:
+    return "assembly" in ((raw.get("type") or "").strip().lower())
+
+
+def _make_primary_label(item: dict) -> str:
+    return item.get("definition") or _prim_name(item.get("prim_path") or "")
 
 
 class HierarchyItem(ui.AbstractItem):
@@ -120,10 +122,6 @@ def _compute_visible_tree_paths(
     matched_paths: set[str],
     effective_parent_by_path: dict[str, str | None],
 ) -> set[str]:
-    """
-    Keep every matched path plus its catalogued ancestors so the filtered tree still
-    preserves enough hierarchy context.
-    """
     visible = set()
 
     for path in matched_paths:
@@ -151,15 +149,11 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
         by_path[prim_path] = item
 
     def find_catalog_parent(path: str, raw_parent: str | None) -> str | None:
-        candidate = raw_parent
-        if not candidate and path:
-            candidate = _parent_path(path)
-
+        candidate = raw_parent or _parent_path(path)
         while candidate and candidate != "/":
             if candidate in by_path:
                 return candidate
             candidate = _parent_path(candidate)
-
         return None
 
     effective_parent_by_path = {}
@@ -167,6 +161,15 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
         effective_parent = find_catalog_parent(prim_path, item.get("parent_path"))
         effective_parent_by_path[prim_path] = effective_parent
         children_by_parent[effective_parent].append(prim_path)
+
+    for parent_path, child_paths in children_by_parent.items():
+        child_paths.sort(
+            key=lambda p: (
+                0 if _is_assembly(by_path[p]) else 1,
+                (_make_primary_label(by_path[p]) or "").lower(),
+                p.lower(),
+            )
+        )
 
     allowed_paths = None
     if visible_paths is not None:
@@ -176,10 +179,8 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
             effective_parent_by_path=effective_parent_by_path,
         )
 
-    root_paths = []
-    for prim_path in by_path:
-        if effective_parent_by_path[prim_path] is None:
-            root_paths.append(prim_path)
+    root_paths = [p for p in by_path if effective_parent_by_path[p] is None]
+    root_paths.sort(key=lambda p: ((_make_primary_label(by_path[p]) or "").lower(), p.lower()))
 
     roots: list[HierarchyItem] = []
 
@@ -189,6 +190,7 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
 
         raw = by_path[path]
 
+        # Keep the previous wrapper-skip behavior for document-like anonymous wrappers.
         if raw.get("document_number") is None and re.match(r"^ST\d", raw.get("definition", "")):
             for child_path in children_by_parent.get(path, []):
                 visit(child_path, kept_parent)
@@ -200,7 +202,9 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
         node = HierarchyItem(
             {
                 "prim_path": path,
-                "label": make_label(raw),
+                "label": _make_primary_label(raw),
+                "secondary_label": raw.get("document_number") or "",
+                "is_assembly": _is_assembly(raw),
                 "raw": raw,
             }
         )
@@ -224,51 +228,209 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
         super().__init__()
         self._widgets_by_path = {}
         self._tree = None
+        self._window = None
+        self._visibility_buttons = {}
 
     def set_tree(self, tree):
         self._tree = tree
 
+    def set_window(self, window):
+        self._window = window
+
     def build_branch(self, model, item, column_id, level, expanded):
-        ui.Spacer(width=level * 16)
+        pass
 
-        if not model.can_item_have_children(item):
-            ui.Spacer(width=16)
-            return
-
-        def _toggle():
-            if self._tree is None:
-                return
-            try:
-                self._tree.set_expanded(item, not expanded, False)
-            except Exception:
-                pass
-
-        with ui.HStack(width=16, height=16):
-            ui.Button(
-                "-" if expanded else "+",
-                width=16,
-                height=16,
-                clicked_fn=_toggle,
-            )
+    def _make_visibility_button_style(self, is_visible: bool):
+        icon_name = "visibility_on.svg" if is_visible else "visibility_off.svg"
+        return {
+            "image_url": f"{_ICONS_DIR}/{icon_name}",
+            "margin": 0,
+        }
 
     def build_widget(self, model, item, column_id, level, expanded):
         prim_path = item.data.get("prim_path")
+        secondary_label = item.data.get("secondary_label") or ""
+        is_assembly = bool(item.data.get("is_assembly"))
+        has_children = model.can_item_have_children(item)
+        can_toggle_visibility = is_assembly or has_children
 
-        with ui.HStack(height=24, spacing=6) as row:
-            ui.Label(
-                item.data["label"],
-                alignment=ui.Alignment.LEFT_CENTER,
-                style={"font_size": 16},
-            )
+        row_visible = True
+        if self._window is not None and prim_path:
+            row_visible = self._window.is_path_effectively_visible(prim_path)
+
+        label_color = 0xFFDADADA if row_visible else 0xFF7A7A7A
+        secondary_color = 0xFF8E8E8E if row_visible else 0xFF666666
+
+        indent_px = max(0, level) * 16
+
+        with ui.HStack(height=22, spacing=6) as row:
+            # Indentation for hierarchy level
+            if indent_px > 0:
+                ui.Spacer(width=indent_px)
+
+            # Arrow immediately left of the name
+            if has_children:
+                def _toggle(i=item, e=expanded):
+                    if self._tree is None:
+                        return
+                    try:
+                        self._tree.set_expanded(i, not e, False)
+                    except Exception:
+                        pass
+
+                icon_name = "chevron_down.svg" if expanded else "chevron_right.svg"
+                with ui.ZStack(width=16, height=16):
+                    ui.Rectangle(
+                        width=16,
+                        height=16,
+                        style={
+                            "background_color": 0x18000000,
+                            "corner_radius": 3,
+                        },
+                    )
+
+                    ui.Button(
+                        "",
+                        image_url=f"{_ICONS_DIR}/{icon_name}",
+                        image_width=15,
+                        image_height=15,
+                        width=16,
+                        height=16,
+                        clicked_fn=_toggle,
+                        style={
+                            "background_color": 0x00000000,
+                            "border_width": 0,
+                            "margin": 0,
+                            "padding": 0,
+                        },
+                    )
+            else:
+                ui.Spacer(width=16)
+
+            # Main label area
+            with ui.HStack(width=ui.Fraction(1), spacing=6):
+                ui.Label(
+                    item.data["label"],
+                    alignment=ui.Alignment.LEFT_CENTER,
+                    width=ui.Fraction(1),
+                    style={"font_size": 14, "color": label_color},
+                    elided_text=True,
+                )
+                if secondary_label:
+                    ui.Label(
+                        secondary_label,
+                        alignment=ui.Alignment.RIGHT_CENTER,
+                        width=0,
+                        style={"font_size": 11, "color": secondary_color},
+                    )
+
+            # Focus button
+            if prim_path:
+                with ui.ZStack(width=15, height=15):
+                    ui.Rectangle(
+                        width=15,
+                        height=15,
+                        style={
+                            "background_color": 0x14000000,
+                            "corner_radius": 3,
+                        },
+                    )
+
+                    ui.Button(
+                        "",
+                        width=15,
+                        height=15,
+                        image_width=15,
+                        image_height=15,
+                        clicked_fn=lambda p=prim_path: self._window.focus_path(p) if self._window else None,
+                        style={
+                            **self._make_focus_button_style(),
+                            "background_color": 0x00000000,
+                            "border_width": 0,
+                            "margin": 0,
+                            "padding": 0,
+                        },
+                        tooltip="Focus on this item",
+                    )
+            else:
+                ui.Spacer(width=22)
+
+            # Visibility button
+            if can_toggle_visibility:
+                current_visible = True
+                if self._window is not None and prim_path:
+                    current_visible = self._window.is_path_effectively_visible(prim_path)
+
+                with ui.ZStack(width=15, height=15):
+                    ui.Rectangle(
+                        width=15,
+                        height=15,
+                        style={
+                            "background_color": 0x14000000,
+                            "corner_radius": 3,
+                        },
+                    )
+
+                    vis_btn = ui.Button(
+                        "",
+                        width=15,
+                        height=15,
+                        image_width=15,
+                        image_height=15,
+                        clicked_fn=lambda p=prim_path: self._window.toggle_path_visibility(p) if self._window else None,
+                        style={
+                            **self._make_visibility_button_style(current_visible),
+                            "background_color": 0x00000000,
+                            "border_width": 0,
+                            "margin": 0,
+                            "padding": 0,
+                        },
+                        tooltip="Hide/show this item",
+                    )
+                if prim_path:
+                    self._visibility_buttons[prim_path] = vis_btn
+            else:
+                ui.Spacer(width=22)
 
         if prim_path:
             self._widgets_by_path[prim_path] = row
+
+    def refresh_visibility_button(self, prim_path: str, is_visible: bool):
+        btn = self._visibility_buttons.get(prim_path)
+        if btn is None:
+            return
+        try:
+            btn.style = self._make_visibility_button_style(is_visible)
+        except Exception:
+            pass
+
+    def refresh_all_visibility_buttons(self):
+        if self._window is None:
+            return
+        for prim_path in list(self._visibility_buttons.keys()):
+            self.refresh_visibility_button(prim_path, self._window.is_path_effectively_visible(prim_path))
 
     def get_widget_by_path(self, prim_path: str):
         return self._widgets_by_path.get(prim_path)
 
     def clear_cached_widgets(self):
         self._widgets_by_path.clear()
+        self._visibility_buttons.clear()
+
+    def _make_icon_button_style(self, icon_name: str):
+        return {
+            "image_url": f"{_ICONS_DIR}/{icon_name}",
+            "margin": 0,
+            "padding": 0,
+        }
+
+    def _make_focus_button_style(self):
+        return self._make_icon_button_style("focus.svg")
+
+    def _make_visibility_button_style(self, is_visible: bool):
+        return self._make_icon_button_style(
+            "visibility_on.svg" if is_visible else "visibility_off.svg"
+        )
 
 
 class HierarchyWindow:
@@ -278,7 +440,7 @@ class HierarchyWindow:
         self._syncing_tree_from_scene = False
         self._syncing_scene_from_tree = False
 
-        self._window = ui.Window(title, width=420, height=760)
+        self._window = ui.Window(title, width=460, height=760)
 
         with self._window.frame:
             self._window.frame.set_style({"Window": {"padding": 2}})
@@ -306,6 +468,7 @@ class HierarchyWindow:
 
                 self._model = HierarchyModel()
                 self._delegate = HierarchyDelegate()
+                self._delegate.set_window(self)
 
                 with ui.ScrollingFrame(
                     height=ui.Fraction(1),
@@ -433,8 +596,6 @@ class HierarchyWindow:
 
         selected_path = selected_paths[0]
 
-        # If search is active and the selected path is outside the filtered tree,
-        # reset the filter so the item can appear.
         if self._model.get_item_by_path(selected_path) is None and self.get_query_text():
             self._query_field.model.set_value("")
             self._apply_search_filter([])
@@ -467,6 +628,7 @@ class HierarchyWindow:
             self._delegate.clear_cached_widgets()
         self._model.set_visible_paths(self.result_paths() or None)
         self._refresh_counts()
+        self._refresh_visibility_buttons()
 
     def _select_tree_item_for_path(self, path: str):
         item = self._model.get_item_by_path(path)
@@ -500,6 +662,51 @@ class HierarchyWindow:
         except Exception:
             pass
 
+    def _get_stage_and_prim(self, prim_path: str):
+        ctx = omni.usd.get_context()
+        stage = ctx.get_stage() if ctx else None
+        if stage is None:
+            return None, None
+        prim = stage.GetPrimAtPath(prim_path)
+        if not prim or not prim.IsValid():
+            return stage, None
+        return stage, prim
+
+    def is_path_effectively_visible(self, prim_path: str) -> bool:
+        _stage, prim = self._get_stage_and_prim(prim_path)
+        if prim is None:
+            return True
+        try:
+            imageable = UsdGeom.Imageable(prim)
+            if not imageable:
+                return True
+            visibility = imageable.ComputeVisibility()
+            return str(visibility) != "invisible"
+        except Exception:
+            return True
+
+    def toggle_path_visibility(self, prim_path: str):
+        stage, prim = self._get_stage_and_prim(prim_path)
+        if stage is None or prim is None:
+            return
+
+        currently_visible = self.is_path_effectively_visible(prim_path)
+        target_value = "invisible" if currently_visible else "inherited"
+        applied = _apply_visibility_map(stage, {prim_path: target_value})
+        if not applied:
+            self._status_label.text = "Could not update visibility."
+            return
+
+        new_visible = self.is_path_effectively_visible(prim_path)
+        self._delegate.refresh_visibility_button(prim_path, new_visible)
+        self._status_label.text = (
+            f"{'Shown' if new_visible else 'Hidden'} {_prim_name(prim_path)}."
+        )
+
+    def _refresh_visibility_buttons(self):
+        if getattr(self, "_delegate", None):
+            self._delegate.refresh_all_visibility_buttons()
+
     def on_search(self):
         text = self.get_query_text()
         if not text:
@@ -520,7 +727,6 @@ class HierarchyWindow:
         matched_paths = [r.get("prim_path") for r in results if r.get("prim_path")]
 
         self._apply_search_filter(results)
-
         self._tree.keep_expanded = bool(matched_paths)
 
         if len(matched_paths) == 1:
@@ -550,6 +756,7 @@ class HierarchyWindow:
             self._delegate.clear_cached_widgets()
         self._model.refresh()
         self._refresh_counts()
+        self._refresh_visibility_buttons()
         if self.get_query_text():
             self.on_search()
         else:
@@ -564,6 +771,7 @@ class HierarchyWindow:
             if getattr(self, "_delegate", None):
                 self._delegate.clear_cached_widgets()
             self._model.refresh()
+            self._refresh_visibility_buttons()
             if self.get_query_text():
                 self.on_search()
             else:
@@ -587,6 +795,7 @@ class HierarchyWindow:
             if getattr(self, "_delegate", None):
                 self._delegate.clear_cached_widgets()
             self._model.refresh()
+            self._refresh_visibility_buttons()
             if self.get_query_text():
                 self.on_search()
             else:
@@ -606,3 +815,13 @@ class HierarchyWindow:
 
         self._selected_result_path = paths[0]
         self._set_usd_selection(paths, from_tree=True)
+
+    def focus_path(self, prim_path: str):
+        if not prim_path:
+            return
+
+        try:
+            ops_api.scene_focus_on([prim_path])
+            self._status_label.text = f"Focused on {_prim_name(prim_path)}."
+        except Exception as e:
+            self._status_label.text = f"Could not focus on {_prim_name(prim_path)}: {e}"

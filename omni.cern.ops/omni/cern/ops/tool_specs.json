@@ -1,0 +1,354 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.catalog.status",
+      "description": "Get the catalog status for the current stage. Use for questions like 'what is the catalog status', 'is the catalog loaded', 'check the catalog', or 'do we have a catalog for this scene'. This is informational only and does not change the scene.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.catalog.refresh",
+      "description": "Reload catalog state for the current stage after clearing cache. Use when the user wants to reload or refresh the current catalog state. This does not rebuild the catalog from the USD scene.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.catalog.rebuild",
+      "description": "Rebuild the sidecar catalog from the current USD stage. Use when the user asks to rebuild, regenerate, or recreate the catalog, especially if it is missing or stale.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.resolve.document_number",
+      "description": "Resolve an exact document_number into matching USD prim paths. Use when the user provides a specific CERN document/item number and wants the matching objects.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "document_number": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_number"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.resolve.targets",
+      "description": "Resolve a user-mentioned target expression into real USD prim paths. If the query contains an ST/st identifier, treat it as a document number. Otherwise perform semantic catalog/PLM search over names, descriptions, and tokens. Use this before any scene operation when the user refers to objects by text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer",
+            "default": null
+          },
+          "action_intent": {
+            "type": "string",
+            "description": "Optional intended action such as select, hide_except, ghost_except, or focus so broad-result handling can stay deterministic but intent-aware."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.search.text",
+      "description": "Search the catalog by natural-language text and return ranked matching objects. Use for requests like 'find', 'search', 'locate', or 'look for' objects when the user does not provide an exact ID. Use this before applying scene actions when the target set must first be identified.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer",
+            "default": null
+          },
+          "action_intent": {
+            "type": "string",
+            "description": "Optional intended action such as select, find, highlight, hide_except, ghost_except, or focus."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.select",
+      "description": "Select the given USD prim paths in the scene. Use when the user says things like 'select these', 'select the results', 'highlight by selection', or wants the matched objects selected without changing visibility.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prim_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "replace": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "prim_paths"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.selection.get_current",
+      "description": "Return the current viewport selection as real USD prim paths. Use when the user refers to 'the selected', 'current selection', 'what I selected', or similar wording.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.selection.get_parent_paths",
+      "description": "Return the parent prim paths of the current viewport selection. Use when the user refers to the parent assembly, containing assembly, or parent of what is currently selected.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.hide_except",
+      "description": "Show only the target objects by hiding non-target sibling subtrees under the relevant root. Use when the user explicitly wants isolation or stronger context removal, such as 'show only', 'isolate', 'hide everything else', 'only keep these visible', or 'show just these'. This is a stronger action than ghost_except. REQUIRED: keep_paths must be resolved USD prim path strings like '/MyPrim'. If you only have a document_number, call cern.resolve.document_number first to get prim paths, then pass those paths here. Never pass IDs or function descriptors.If the user mentions an identifier starting with ST or st, interpret it as a document number and resolve it first. Never pass raw ST identifiers directly as keep_paths.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "keep_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved USD prim paths e.g. ['/Foo']. Not design IDs."
+          },
+          "root_path": {
+            "type": "string"
+          },
+          "source_query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "keep_paths"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.hide_except_selected",
+      "description": "Hide everything except the current viewport selection. Use when the user says 'hide everything except the selected', 'show only the selected', or similar wording.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "root_path": {
+            "type": "string"
+          },
+          "source_query": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.hide_except_parent_of_selected",
+      "description": "Hide everything except the parent assemblies of the current selection. Use for requests like 'hide everything except its parent assembly' or 'show only the parent assembly of the selected object'.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "root_path": {
+            "type": "string"
+          },
+          "source_query": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.reset_view",
+      "description": "Reset the current reversible view state and return to the baseline scene view. Use for requests like 'reset the view', 'go back', 'restore the scene', 'show everything again', or 'clear the current visibility state'.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.undo",
+      "description": "Undo the last reversible scene visibility operation. Use when the user says 'undo' or wants to revert the previous scene action.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.redo",
+      "description": "Redo the last undone reversible scene visibility operation. Use when the user says 'redo' or wants to reapply the last reverted scene action.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.focus_on",
+      "description": "Frame the viewport camera smoothly on the given prim paths. Use when the user says 'zoom to', 'zoom into', 'focus on', 'look at', 'fly to', 'go to''center on', or 'show me' a specific element. Call cern.resolve.targets first if you only have text or an identifier rather than real USD prim paths.Camera is released after framing so the user can move freely.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prim_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved USD prim paths to frame the camera on."
+          }
+        },
+        "required": [
+          "prim_paths"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.scene.focus_selected",
+      "description": "Frame the viewport camera on the current selection. Use when the user says 'zoom into the selected' or 'focus on what I selected'.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.workset.save",
+      "description": "Save the current active reversible view state as a named workset. Use when the user says 'save this', 'save this view', 'keep this setup', 'store this result', or wants to reuse the current scene state later.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "default": ""
+          },
+          "source_query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.workset.list",
+      "description": "List the saved worksets for the current stage. Use when the user asks what saved worksets exist.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.workset.load",
+      "description": "Load and apply a saved workset by id. Use when the user wants to restore a previously saved workset or saved view.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "workset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workset_id"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.workset.delete",
+      "description": "Delete a saved workset by id. Use only when the user explicitly wants to remove a saved workset.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "workset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workset_id"
+        ]
+      }
+    }
+  }
+]

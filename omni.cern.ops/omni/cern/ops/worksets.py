@@ -7,7 +7,7 @@ import omni.usd
 import os
 from . import state as ops_state
 from .paths import current_worksets_path
-from .scene import hide_except
+from .scene.operations import hide_except
 
 def get_stage():
     ctx = omni.usd.get_context()
