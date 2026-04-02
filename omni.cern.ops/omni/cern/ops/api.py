@@ -22,6 +22,7 @@ from .catalog_service import (
     load_catalog_for_stage,
     rebuild_catalog_for_stage,
     refresh_catalog_state,
+    clear_catalog_cache,
 )
 from .resolver import resolve_document_number, resolve_targets
 from .search_service import search_text

@@ -137,6 +137,15 @@ def _compute_visible_tree_paths(
 
     return visible
 
+def _make_secondary_label(raw: dict) -> str:
+    document_number = (raw.get("document_number") or "").strip()
+    version = (raw.get("version") or "").strip()
+
+    if document_number and version:
+        return f"{document_number}.{version}"
+    if document_number:
+        return document_number
+    return ""
 
 def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -> list[HierarchyItem]:
     by_path = {}
@@ -203,7 +212,7 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
             {
                 "prim_path": path,
                 "label": _make_primary_label(raw),
-                "secondary_label": raw.get("document_number") or "",
+                "secondary_label": _make_secondary_label(raw),
                 "is_assembly": _is_assembly(raw),
                 "raw": raw,
             }
@@ -321,7 +330,7 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
                         secondary_label,
                         alignment=ui.Alignment.RIGHT_CENTER,
                         width=0,
-                        style={"font_size": 11, "color": secondary_color},
+                        style={"font_size": 13, "color": secondary_color},
                     )
 
             # Focus button
@@ -434,7 +443,7 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
 
 
 class HierarchyWindow:
-    def __init__(self, title="CERN Hierarchy"):
+    def __init__(self, title="CAD Tree"):
         self._search_results = []
         self._selected_result_path = None
         self._syncing_tree_from_scene = False

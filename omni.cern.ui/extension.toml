@@ -9,10 +9,13 @@ readme = "README.md"
 [dependencies]
 "omni.ui" = {}
 "omni.usd" = {}
+"omni.timeline" = {}
 "omni.kit.menu.utils" = {}
 "omni.cern.ops" = {}
 "omni.kit.widget.viewport" = {}
 "omni.kit.viewport.utility" = {}
+"omni.kit.widget.timeline" = {}
+"omni.anim.window.timeline" = {}
 
 [[python.module]]
 name = "omni.cern.ui"
