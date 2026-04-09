@@ -37,8 +37,3 @@ class CERNChatNetworkNode(MultiAgentNetworkNode):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.metadata["description"] = "CERN multi-agent router for scene operations."
-        self.metadata["examples"] = [
-            "Select vacuum vessels",
-            "Hide everything except the selected objects",
-            "Save this set for later",
-        ]

@@ -30,12 +30,6 @@ class CERNSceneOpsNetworkNode(NetworkNode):
         self._conversation_context = ConversationContext()
 
         self.metadata["description"] = "CERN scene operations agent for selection, filtering, focus, and worksets."
-        self.metadata["examples"] = [
-            "Select vacuum vessels",
-            "Hide everything except the selected objects",
-            "Focus on ST0381019_01",
-            "Save this set for later",
-        ]
 
         print(f"[NODE __init__] id={id(self)}")
         print(f"[NODE pre] id={id(self)} pending={self._pending_resolution_state}")

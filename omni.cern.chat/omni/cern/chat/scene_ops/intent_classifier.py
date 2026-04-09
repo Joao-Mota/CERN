@@ -172,7 +172,8 @@ class IntentClassifier:
             - select: identify / highlight / pick objects
             - hide_except: isolate by hiding everything else
             - ghost_except: preserve context by ghosting everything else
-            - focus: frame / zoom / center on target
+            - focus: frame / zoom / center on target. Also triggered by: 'go to', 'navigate to',
+              'fly to', 'move to', 'take me to', 'bring me to', 'where is', 'show me where'
             - show: reveal hidden content
             - reset: restore normal scene/view state
             - workset_save: save current state / selection / view

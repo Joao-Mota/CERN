@@ -696,7 +696,7 @@ class CERNToolModifier(NetworkModifier):
         else:
             base = (
                 f"I found {count} matches for '{query}'. "
-                f"Do you want me to apply this to all of them, or youu prefer to be more specific?"
+                f"Do you want me to apply this to all of them, or you prefer to be more specific?"
             )
 
         if hints:

@@ -25,6 +25,9 @@ from .camera import (
     _compute_target_camera_pose_corner_above,
     _get_active_camera_path,
     _animate_camera_to,
+    _build_scene_bbox_lists,
+    _pick_best_camera_position,
+    _pick_best_camera_position_gpu,
 )
 
 CAMERA_ANIMATION_ENABLED = True
@@ -199,17 +202,43 @@ def focus_on(prim_paths: List[str]) -> Dict[str, Any]:
             "affected_paths": list(prim_paths or []),
         }
 
+    # Select the target prims immediately so the info window shows their metadata.
+    select_prim_paths(prim_paths, replace=True)
+
     async def _run():
         try:
             camera_path = _get_active_camera_path(stage)
 
-            target_pos = _compute_target_camera_pose_corner_above(
+            containment_boxes, occlusion_boxes = _build_scene_bbox_lists(
+                stage, exclude_paths=list(prim_paths), target_radius=radius
+            )
+            pose = _capture_camera_pose(stage)
+            current_cam_pos = Gf.Vec3d(*pose["translate"]) if pose else None
+
+            # Use GPU-based scoring: tests top heuristic candidates with
+            # instance segmentation to find the position with the best
+            # actual visibility of the target.
+            target_pos = await _pick_best_camera_position_gpu(
+                stage=stage,
+                camera_path=camera_path,
                 centroid=centroid,
                 extents=extents,
-                extra_x=500.0,
-                extra_y=500.0,
-                extra_z=350.0,
+                radius=radius,
+                containment_boxes=containment_boxes,
+                occlusion_boxes=occlusion_boxes,
+                current_cam_pos=current_cam_pos,
             )
+
+            if target_pos is None:
+                # Fallback to heuristic-only
+                target_pos = _pick_best_camera_position(
+                    centroid=centroid,
+                    extents=extents,
+                    radius=radius,
+                    containment_boxes=containment_boxes,
+                    occlusion_boxes=occlusion_boxes,
+                    current_cam_pos=current_cam_pos,
+                )
 
             print(
                 f"[focus_on] camera={camera_path} centroid={centroid} "

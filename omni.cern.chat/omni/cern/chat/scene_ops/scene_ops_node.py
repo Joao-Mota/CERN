@@ -105,6 +105,9 @@ class CERNSceneOpsNode(RunnableNode):
         - When the user refers to the current selection, use current-selection tools rather than asking them to restate IDs.
         - When the user refers to a parent assembly of the selected target, use parent-of-selection tools rather than passing empty keep_paths.
         - Use cern.scene.focus_on when the user wants to focus the camera on resolved targets.
+          This includes phrases like: 'zoom into', 'zoom to', 'go to', 'navigate to', 'fly to',
+          'move to', 'take me to', 'bring me to', 'center on', 'look at', 'show me where X is'.
+          Always resolve the target first with cern.resolve.targets, then call cern.scene.focus_on with the paths.
         - Use cern.scene.reset_view to restore the baseline scene state.
         - Use cern.scene.undo and cern.scene.redo for reversible scene operations.
         - Use cern.workset.save only when the user asks to save the current state or explicitly wants to keep a result/context for reuse.

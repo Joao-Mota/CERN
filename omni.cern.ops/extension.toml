@@ -13,6 +13,4 @@ readme = "README.md"
 name = "omni.cern.ops"
 
 [settings]
-exts."omni.cern.ops".task_csv.task_path = "C:/Users/motaj/Desktop/FEUP/Tese/taskDEV.csv"
-exts."omni.cern.ops".task_csv.location_path = "C:/Users/motaj/Desktop/FEUP/Tese/locationDEV.csv"
-exts."omni.cern.ops".task_csv.asso_path = "C:/Users/motaj/Desktop/FEUP/Tese/asso_task_locationDEV.csv"
+exts."omni.cern.ops".task_csv.task_path = "C:/Users/motaj/Desktop/FEUP/Tese/testTasks.csv"

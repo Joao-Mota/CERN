@@ -9,7 +9,7 @@ from .extract import (
     iter_prims,
 )
 
-CATALOG_VERSION = 9
+CATALOG_VERSION = 10
 
 _NOISE_TOKENS = {
     "unknown",
@@ -48,12 +48,8 @@ def build_catalog_from_stage(
 
     for prim in iter_prims(stage, xforms_only=index_xforms_only):
         definition = prim.GetName()
-        if re.match(r"^ST\d", definition) and not prim.GetAttribute("document_number"):
-            continue
 
         plm = extract_plm_fields(prim)
-        if prim.GetTypeName() == "Xform" and not prim.GetChildren() and not plm.get("plm_id"):
-            continue
 
         layout = extract_layout_fields(prim)
         layout = _drop_empty_fields(layout)
@@ -222,6 +218,12 @@ def _build_search_tokens(entry: Dict[str, Any]) -> List[str]:
         entry.get("element_layout_name", ""),
         entry.get("element_layout_type_name", ""),
         entry.get("element_machine", ""),
+
+        entry.get("region_fullname", ""),
+        entry.get("region_cell", ""),
+        entry.get("region_floor", ""),
+        entry.get("region_side", ""),
+        entry.get("region_ip", ""),
     ]
 
     raw = " ".join(str(p).strip() for p in parts if p is not None and str(p).strip())

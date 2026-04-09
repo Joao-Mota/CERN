@@ -34,6 +34,7 @@ from .task_data import (
     clear_task_csv_data,
     get_task_csv_data_stats,
     get_tasks_for_layout_name,
+    get_tasks_for_element,
     load_task_csv_data,
     rebuild_task_csv_matches_for_stage,
     task_csv_data_ready,
@@ -352,4 +353,3 @@ class CernOpsAPI:
 
     def workset_delete(self, workset_id: str) -> Dict[str, Any]:
         return delete_workset(workset_id=workset_id)
-    

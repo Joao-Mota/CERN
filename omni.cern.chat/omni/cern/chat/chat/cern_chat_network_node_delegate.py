@@ -1,19 +1,17 @@
 from lc_agent import NetworkNode
-from omni.ai.langchain.widget.core.network_node_delegate import NetworkNodeDelegate
+from ..widget.network_node_delegate import NetworkNodeDelegate
+import omni.ui as ui
 
 
 class CERNChatNetworkNodeDelegate(NetworkNodeDelegate):
     """
-    Render the visible wrapper node using the most useful child output when available.
-
-    This fixes the case where:
-    - the worker child finishes,
-    - the final reply exists in the expanded tree,
-    - but the wrapper row keeps spinning.
+    Render the visible wrapper node using the most useful child output when available,
+    but use the local widget delegate path instead of the stock Omni one.
     """
 
     def __init__(self):
         super().__init__()
+        raise RuntimeError("USING MY CERNChatNetworkNodeDelegate")
 
     def _get_display_node(self, network, node):
         try:
@@ -21,7 +19,6 @@ class CERNChatNetworkNodeDelegate(NetworkNodeDelegate):
         except Exception:
             children = []
 
-        # Prefer the last child that already has visible text content.
         for child in reversed(children):
             outputs = getattr(child, "outputs", None)
             if outputs is None:
@@ -39,6 +36,4 @@ class CERNChatNetworkNodeDelegate(NetworkNodeDelegate):
 
     def _build_agent_body(self, network, node: NetworkNode):
         display_node = self._get_display_node(network, node)
-
-        # If the child has the final content, render that instead of the wrapper row.
         return NetworkNodeDelegate._build_agent_body(self, network, display_node)

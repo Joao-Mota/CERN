@@ -386,27 +386,6 @@ def _try_exact_identifier_match(cat: Dict[str, Any], query: str) -> Optional[Dic
 
     return None
 
-def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]:
-    q = (query or "").strip()
-    hints = [
-        f'Specify a type for "{q}"',
-        f'Specify a sector or area for "{q}"',
-        f'Specify a parent assembly for "{q}"',
-    ]
-
-    labels = [g.get("label") for g in candidate_groups[:3] if g.get("label")]
-    for label in labels:
-        hints.append(f'Use a more specific name like "{label}"')
-
-    # remove duplicates while preserving order
-    out = []
-    seen = set()
-    for h in hints:
-        if h not in seen:
-            seen.add(h)
-            out.append(h)
-    return out[:5]
-
 
 def _classify_search_result(
     query: str,
@@ -451,7 +430,6 @@ def _classify_search_result(
     )
 
     if broad_count:
-        hints = _make_narrowing_hints(query, candidate_groups)
 
         if dominant_group and total_results <= 300 and intent in (low_risk_intents | scene_apply_intents):
             return {
@@ -463,7 +441,6 @@ def _classify_search_result(
                 ),
                 "suggestion": top_label,
                 "broad_query": True,
-                "narrowing_hints": hints,
                 "match_count": total_results,
                 "broad_scope": "coherent_many",
                 "safe_to_apply": True,
@@ -479,7 +456,6 @@ def _classify_search_result(
             ),
             "suggestion": top_label,
             "broad_query": True,
-            "narrowing_hints": hints,
             "match_count": total_results,
             "broad_scope": "coherent_many" if dominant_group else "mixed_many",
             "safe_to_apply": False,

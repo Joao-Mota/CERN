@@ -5,7 +5,7 @@ from pxr import UsdGeom
 
 # PLM metadata fields
 PLM_CLASSIFICATION  = "cern:plm:classification"
-PLM_DESCRIPTION     = "cern:plm:description"
+PLM_DESCRIPTION     = "cern:plm:keyed_name"
 PLM_DRAWING_REF     = "cern:plm:drawing_reference"
 PLM_ID              = "cern:plm:id"
 PLM_ITEM_NUMBER     = "cern:plm:item_number"
@@ -44,10 +44,18 @@ ELEMENT_LAYOUT_NAME = "cern:element:layout_name"
 ELEMENT_LAYOUT_TYPE_NAME = "cern:element:layout_type_name"
 ELEMENT_MACHINE = "cern:element:machine"
 
+REGION_CELL = "cern:region:cell"
+REGION_FLOOR = "cern:region:floor"
+REGION_FULLNAME = "cern:region:fullname"
+REGION_IP = "cern:region:ip"
+REGION_S_START = "cern:region:s_start"
+REGION_S_END = "cern:region:s_end"
+REGION_SIDE = "cern:region:side"
+
 def extract_plm_fields(prim) -> dict:
     return {
         "plm_classification": clean(get_attr_str(prim, PLM_CLASSIFICATION)),
-        "plm_description":    clean(get_attr_str(prim, PLM_DESCRIPTION)),
+        "plm_description":    trim_leading_words(clean(get_attr_str(prim, PLM_DESCRIPTION)), 2),
         "plm_drawing_ref":    clean(get_attr_str(prim, PLM_DRAWING_REF)),
         "plm_id":             clean(get_attr_str(prim, PLM_ID)),
         "plm_item_number":    clean(get_attr_str(prim, PLM_ITEM_NUMBER)),
@@ -87,6 +95,14 @@ def extract_layout_fields(prim) -> dict:
         "element_layout_name": clean(get_attr_str(prim, ELEMENT_LAYOUT_NAME)),
         "element_layout_type_name": clean(get_attr_str(prim, ELEMENT_LAYOUT_TYPE_NAME)),
         "element_machine": clean(get_attr_str(prim, ELEMENT_MACHINE)),
+
+        "region_cell": clean(get_attr_str(prim, REGION_CELL)),
+        "region_floor": clean(get_attr_str(prim, REGION_FLOOR)),
+        "region_fullname": clean(get_attr_str(prim, REGION_FULLNAME)),
+        "region_ip": clean(get_attr_str(prim, REGION_IP)),
+        "region_s_start": clean(get_attr_str(prim, REGION_S_START)),
+        "region_s_end": clean(get_attr_str(prim, REGION_S_END)),
+        "region_side": clean(get_attr_str(prim, REGION_SIDE)),
     }
 
 
@@ -108,6 +124,18 @@ def clean(s: Optional[str]) -> Optional[str]:
         return None
     s = s.strip()
     return s if s else None
+
+
+def trim_leading_words(s: Optional[str], count: int) -> Optional[str]:
+    if s is None:
+        return None
+
+    parts = s.split()
+    if len(parts) <= count:
+        return s
+
+    trimmed = " ".join(parts[count:]).strip()
+    return trimmed or None
 
 
 _token_re = re.compile(r"[A-Za-z0-9]+")

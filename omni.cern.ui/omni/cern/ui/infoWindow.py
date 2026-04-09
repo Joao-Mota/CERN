@@ -1,8 +1,75 @@
 import omni.ui as ui
 import omni.usd
 import omni.kit.app
+import carb
 from pxr import Sdf
 from omni.cern.ops import api as ops_api
+
+
+def _prim_name(path: str) -> str:
+    if not path:
+        return ""
+    return path.rsplit("/", 1)[-1]
+
+
+# ---------------------------------------------------------------------------
+# Task type → selection outline color mapping
+# ---------------------------------------------------------------------------
+# Colors are (R, G, B) floats in [0, 1].
+# The task type is matched case-insensitively against WORKTYPE_PROJECT
+# and also against keywords in the task NAME.
+
+TASK_TYPE_COLORS = {
+    "removal":        (0.9, 0.2, 0.2),    # red
+    "dismantle":      (0.9, 0.2, 0.2),    # red
+    "maintenance":    (1.0, 0.8, 0.0),    # yellow
+    "consolidation":  (1.0, 0.6, 0.0),    # orange
+    "installation":   (0.2, 0.8, 0.2),    # green
+    "transport":      (0.4, 0.6, 1.0),    # blue
+}
+
+DEFAULT_OUTLINE_COLOR = (1.0, 0.6, 0.0)   # orange — Omniverse default
+
+_OUTLINE_SETTINGS_PATH = "/persistent/app/viewport/outline/color"
+
+
+def _classify_task_type(task: dict) -> str:
+    """
+    Determine the task type from WORKTYPE_PROJECT and task NAME.
+    Returns the matched type key or empty string.
+    """
+    worktype = (task.get("WORKTYPE_PROJECT") or "").strip().lower()
+    name = (task.get("NAME") or "").strip().lower()
+
+    # Check worktype first
+    for key in TASK_TYPE_COLORS:
+        if key in worktype:
+            return key
+
+    # Then check task name for keywords
+    for key in TASK_TYPE_COLORS:
+        if key in name:
+            return key
+
+    return ""
+
+
+def _get_task_color(task: dict):
+    """Get the (R, G, B) color for a task based on its type."""
+    task_type = _classify_task_type(task)
+    return TASK_TYPE_COLORS.get(task_type, DEFAULT_OUTLINE_COLOR)
+
+
+def _set_selection_outline_color(r: float, g: float, b: float):
+    """Change the viewport selection outline color."""
+    settings = carb.settings.get_settings()
+    settings.set(_OUTLINE_SETTINGS_PATH, [r, g, b, 1.0])
+
+
+def _reset_selection_outline_color():
+    """Reset to default Omniverse outline color."""
+    r, g, b = DEFAULT_OUTLINE_COLOR
+    _set_selection_outline_color(r, g, b)
 
 
 class InfoWindow:
@@ -18,6 +85,8 @@ class InfoWindow:
 
         self._catalog_cache = None
         self._catalog_by_path = {}
+        self._selected_task = None
+        self._selected_task_id = None
 
         self._update_sub = omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(
             self._on_update,
@@ -59,6 +128,13 @@ class InfoWindow:
             return
 
         self._ensure_catalog_cache()
+
+        # Clear task selection when switching objects
+        if selected_path != self._selected_prim_path:
+            if self._selected_task_id is not None:
+                _reset_selection_outline_color()
+            self._selected_task = None
+            self._selected_task_id = None
 
         if not selected_path:
             self._selected_prim_path = None
@@ -287,17 +363,130 @@ class InfoWindow:
                         self._add_row("Model Transform Name", item.get("layout_model_transform_name"))
 
             element_layout_name = item.get("element_layout_name")
-            tasks = ops_api.get_tasks_for_layout_name(element_layout_name)
-            stats = ops_api.get_task_csv_data_stats()
 
-            self._add_section("Tasks")
-            self._add_row("Selected Layout Name", element_layout_name)
-            self._add_row("Matched Tasks", str(len(tasks)))
+            tasks = ops_api.get_tasks_for_element(
+                element_name=element_layout_name,
+            )
 
-            for i, task in enumerate(tasks[:5], start=1):
-                self._add_row(f"Task {i} Name", task.get("NAME"))
-                self._add_row(f"Task {i} ID", task.get("ID"))
+            if tasks:
+                with ui.CollapsableFrame(f"Tasks ({len(tasks)})", collapsed=False):
+                    with ui.VStack(spacing=2):
+                        for task in tasks:
+                            self._build_task_row(task)
+
+    def _build_task_row(self, task: dict):
+        """Build a clickable task row with color indicator."""
+        task_id = task.get("ID", "")
+        task_name = (task.get("NAME") or "Unnamed task").strip()
+        task_type = _classify_task_type(task)
+        color = _get_task_color(task)
+        is_selected = (self._selected_task_id == task_id)
+
+        # Color as 0xAARRGGBB for omni.ui
+        color_int = (
+            0xFF000000
+            | (int(color[0] * 255) << 16)
+            | (int(color[1] * 255) << 8)
+            | int(color[2] * 255)
+        )
+
+        bg_color = 0xFF334A66 if is_selected else 0xFF2A2A2A
+        border_color = color_int if is_selected else 0xFF3A3A3A
+
+        with ui.ZStack(height=0):
+            # Background
+            ui.Rectangle(
+                style={
+                    "background_color": bg_color,
+                    "border_color": border_color,
+                    "border_width": 2 if is_selected else 1,
+                    "border_radius": 4,
+                },
+            )
+
+            with ui.VStack(spacing=2):
                 ui.Spacer(height=4)
+
+                with ui.HStack(spacing=6, height=20):
+                    ui.Spacer(width=6)
+
+                    # Color dot indicating task type
+                    with ui.ZStack(width=12, height=12):
+                        ui.Circle(
+                            radius=6,
+                            style={"background_color": color_int, "border_width": 0},
+                        )
+                    ui.Spacer(width=2)
+
+                    # Task name — clickable
+                    ui.Label(
+                        task_name,
+                        width=ui.Fraction(1),
+                        elided_text=True,
+                        style={
+                            "font_size": 13,
+                            "color": 0xFFFFFFFF if is_selected else 0xFFDADADA,
+                        },
+                    )
+
+                # Type label and duration
+                with ui.HStack(spacing=6, height=16):
+                    ui.Spacer(width=26)
+                    if task_type:
+                        ui.Label(
+                            task_type.capitalize(),
+                            width=80,
+                            style={"font_size": 11, "color": color_int},
+                        )
+
+                    duration = (task.get("DURATION") or "").strip()
+                    if duration:
+                        ui.Label(
+                            duration,
+                            width=60,
+                            style={"font_size": 11, "color": 0xFF888888},
+                        )
+
+                    responsible = (task.get("TECHNICAL_RESPONSIBLE") or "").strip()
+                    if responsible:
+                        ui.Label(
+                            responsible,
+                            width=ui.Fraction(1),
+                            elided_text=True,
+                            style={"font_size": 11, "color": 0xFF888888},
+                        )
+
+                ui.Spacer(height=4)
+
+            # Invisible click area covering the whole row
+            ui.InvisibleButton(
+                width=ui.Fraction(1),
+                height=0,
+                clicked_fn=lambda t=task, tid=task_id: self._on_task_clicked(t, tid),
+            )
+
+    def _on_task_clicked(self, task: dict, task_id: str):
+        """Handle task selection — toggle and update outline color."""
+        if self._selected_task_id == task_id:
+            # Deselect
+            self._selected_task = None
+            self._selected_task_id = None
+            _reset_selection_outline_color()
+            print(f"[InfoWindow] Deselected task, outline reset to default")
+        else:
+            # Select
+            self._selected_task = task
+            self._selected_task_id = task_id
+            color = _get_task_color(task)
+            _set_selection_outline_color(*color)
+            task_type = _classify_task_type(task)
+            print(
+                f"[InfoWindow] Selected task '{task.get('NAME', '')}' "
+                f"type='{task_type}' color={color}"
+            )
+
+        # Rebuild to update visual selection state
+        self._rebuild_content()
 
     def _add_section(self, title):
         ui.Spacer(height=6)

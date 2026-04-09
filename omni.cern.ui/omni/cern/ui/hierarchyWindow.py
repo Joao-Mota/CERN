@@ -199,12 +199,6 @@ def build_major_tree(items: list[dict], visible_paths: set[str] | None = None) -
 
         raw = by_path[path]
 
-        # Keep the previous wrapper-skip behavior for document-like anonymous wrappers.
-        if raw.get("document_number") is None and re.match(r"^ST\d", raw.get("definition", "")):
-            for child_path in children_by_parent.get(path, []):
-                visit(child_path, kept_parent)
-            return
-
         if (raw.get("type") or "").strip() in EXCLUDED_TYPE_NAMES:
             return
 
@@ -261,7 +255,7 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
         secondary_label = item.data.get("secondary_label") or ""
         is_assembly = bool(item.data.get("is_assembly"))
         has_children = model.can_item_have_children(item)
-        can_toggle_visibility = is_assembly or has_children
+        can_toggle_visibility = bool(prim_path)
 
         row_visible = True
         if self._window is not None and prim_path:
@@ -271,11 +265,40 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
         secondary_color = 0xFF8E8E8E if row_visible else 0xFF666666
 
         indent_px = max(0, level) * 16
+        line_color = 0x99D3D3D3
 
-        with ui.HStack(height=22, spacing=6) as row:
-            # Indentation for hierarchy level
-            if indent_px > 0:
-                ui.Spacer(width=indent_px)
+        with ui.HStack(height=22, spacing=0) as row:
+            # Tree connector lines for each ancestor level (skip level 0 = root)
+            for lvl in range(1, level):
+                with ui.ZStack(width=16, height=22):
+                    # Vertical line running down through this column
+                    with ui.Placer(offset_x=7, offset_y=0):
+                        ui.Rectangle(
+                            width=1,
+                            height=22,
+                            style={"background_color": line_color, "border_width": 0},
+                        )
+
+            # Connector for the current item: horizontal branch (skip root level)
+            if level > 1:
+                with ui.ZStack(width=16, height=22):
+                    # Vertical line (top half, connects to parent)
+                    with ui.Placer(offset_x=7, offset_y=0):
+                        ui.Rectangle(
+                            width=1,
+                            height=11,
+                            style={"background_color": line_color, "border_width": 0},
+                        )
+                    # Horizontal line (branch to the item)
+                    with ui.Placer(offset_x=7, offset_y=10):
+                        ui.Rectangle(
+                            width=9,
+                            height=1,
+                            style={"background_color": line_color, "border_width": 0},
+                        )
+
+            # Spacer between connector and arrow/label
+            ui.Spacer(width=2)
 
             # Arrow immediately left of the name
             if has_children:
@@ -288,33 +311,39 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
                         pass
 
                 icon_name = "chevron_down.svg" if expanded else "chevron_right.svg"
-                with ui.ZStack(width=16, height=16):
-                    ui.Rectangle(
-                        width=16,
-                        height=16,
-                        style={
-                            "background_color": 0x18000000,
-                            "corner_radius": 3,
-                        },
-                    )
 
-                    ui.Button(
-                        "",
-                        image_url=f"{_ICONS_DIR}/{icon_name}",
-                        image_width=15,
-                        image_height=15,
-                        width=16,
-                        height=16,
-                        clicked_fn=_toggle,
-                        style={
-                            "background_color": 0x00000000,
-                            "border_width": 0,
-                            "margin": 0,
-                            "padding": 0,
-                        },
-                    )
+                with ui.VStack(width=16, height=22, spacing=0):
+                    ui.Spacer(height=ui.Fraction(1))
+                    with ui.ZStack(width=16, height=16):
+                        ui.Rectangle(
+                            width=16,
+                            height=16,
+                            style={
+                                "background_color": 0x18000000,
+                                "corner_radius": 3,
+                            },
+                        )
+                        ui.Button(
+                            "",
+                            image_url=f"{_ICONS_DIR}/{icon_name}",
+                            image_width=15,
+                            image_height=15,
+                            width=16,
+                            height=16,
+                            clicked_fn=_toggle,
+                            style={
+                                "background_color": 0x00000000,
+                                "border_width": 0,
+                                "margin": 0,
+                                "padding": 0,
+                            },
+                        )
+                    ui.Spacer(height=ui.Fraction(1))
             else:
                 ui.Spacer(width=16)
+
+            # Padding between arrow and name
+            ui.Spacer(width=6)
 
             # Main label area
             with ui.HStack(width=ui.Fraction(1), spacing=6):
@@ -334,72 +363,83 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
                     )
 
             # Focus button
+            ui.Spacer(width=6)
             if prim_path:
-                with ui.ZStack(width=15, height=15):
-                    ui.Rectangle(
-                        width=15,
-                        height=15,
-                        style={
-                            "background_color": 0x14000000,
-                            "corner_radius": 3,
-                        },
-                    )
+                with ui.VStack(width=15, height=22, spacing=0):
+                    ui.Spacer(height=ui.Fraction(1))
+                    with ui.ZStack(width=15, height=15):
+                        ui.Rectangle(
+                            width=15,
+                            height=15,
+                            style={
+                                "background_color": 0x14000000,
+                                "corner_radius": 3,
+                            },
+                        )
 
-                    ui.Button(
-                        "",
-                        width=15,
-                        height=15,
-                        image_width=15,
-                        image_height=15,
-                        clicked_fn=lambda p=prim_path: self._window.focus_path(p) if self._window else None,
-                        style={
-                            **self._make_focus_button_style(),
-                            "background_color": 0x00000000,
-                            "border_width": 0,
-                            "margin": 0,
-                            "padding": 0,
-                        },
-                        tooltip="Focus on this item",
-                    )
+                        ui.Button(
+                            "",
+                            width=15,
+                            height=15,
+                            image_width=15,
+                            image_height=15,
+                            clicked_fn=lambda p=prim_path: self._window.focus_path(p) if self._window else None,
+                            style={
+                                **self._make_focus_button_style(),
+                                "background_color": 0x00000000,
+                                "border_width": 0,
+                                "margin": 0,
+                                "padding": 0,
+                            },
+                            tooltip="Focus on this item",
+                        )
+                    ui.Spacer(height=ui.Fraction(1))
             else:
                 ui.Spacer(width=22)
 
             # Visibility button
+            ui.Spacer(width=6)
             if can_toggle_visibility:
                 current_visible = True
                 if self._window is not None and prim_path:
                     current_visible = self._window.is_path_effectively_visible(prim_path)
 
-                with ui.ZStack(width=15, height=15):
-                    ui.Rectangle(
-                        width=15,
-                        height=15,
-                        style={
-                            "background_color": 0x14000000,
-                            "corner_radius": 3,
-                        },
-                    )
+                with ui.VStack(width=15, height=22, spacing=0):
+                    ui.Spacer(height=ui.Fraction(1))
+                    with ui.ZStack(width=15, height=15):
+                        ui.Rectangle(
+                            width=15,
+                            height=15,
+                            style={
+                                "background_color": 0x14000000,
+                                "corner_radius": 3,
+                            },
+                        )
 
-                    vis_btn = ui.Button(
-                        "",
-                        width=15,
-                        height=15,
-                        image_width=15,
-                        image_height=15,
-                        clicked_fn=lambda p=prim_path: self._window.toggle_path_visibility(p) if self._window else None,
-                        style={
-                            **self._make_visibility_button_style(current_visible),
-                            "background_color": 0x00000000,
-                            "border_width": 0,
-                            "margin": 0,
-                            "padding": 0,
-                        },
-                        tooltip="Hide/show this item",
-                    )
+                        vis_btn = ui.Button(
+                            "",
+                            width=15,
+                            height=15,
+                            image_width=15,
+                            image_height=15,
+                            clicked_fn=lambda p=prim_path: self._window.toggle_path_visibility(p) if self._window else None,
+                            style={
+                                **self._make_visibility_button_style(current_visible),
+                                "background_color": 0x00000000,
+                                "border_width": 0,
+                                "margin": 0,
+                                "padding": 0,
+                            },
+                            tooltip="Hide/show this item",
+                        )
+                    ui.Spacer(height=ui.Fraction(1))
+
                 if prim_path:
                     self._visibility_buttons[prim_path] = vis_btn
             else:
                 ui.Spacer(width=22)
+
+            ui.Spacer(width=6)
 
         if prim_path:
             self._widgets_by_path[prim_path] = row

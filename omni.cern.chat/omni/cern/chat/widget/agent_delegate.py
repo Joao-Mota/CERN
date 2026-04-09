@@ -217,16 +217,6 @@ class LayoutDelegate(AgentDelegate):
                         with ui.VStack():
                             ui.Spacer()
                             ui.Button(
-                                name="Copy-text",
-                                image_width=25,
-                                image_height=25,
-                                height=0,
-                                clicked_fn=lambda a=agent: self.copy_text(self._get_copy_text(a)),
-                            )
-                            ui.Spacer()
-                        with ui.VStack():
-                            ui.Spacer()
-                            ui.Button(
                                 name="delete",
                                 image_width=20,
                                 image_height=20,
@@ -479,6 +469,8 @@ class LayoutDelegate(AgentDelegate):
     def build_request_buttons(self, network, input_model):
         """Builds the buttons for the request widget"""
 
+        print("[CERN LOCAL] widget/agent_delegate.py is being used")
+
         def send_clicked_fn(network, model):
             prompt = _process_prompt(model, self._field_state._image_path)
             if prompt:
@@ -708,26 +700,11 @@ class LayoutDelegate(AgentDelegate):
                     ui.Spacer(width=95)
                     ui.Label(agent.name or type(agent).__name__, name="bot_name", width=0)
                     ui.Spacer(width=20)
-                    ui.Button(
-                        name="Thumb-up",
-                        width=30,
-                        enabled=0,  # , clicked_fn=lambda n=network, a=agent: send_rated_event(n, a, 1)
-                    )
-                    ui.Button(
-                        name="Thumb-down",
-                        width=30,
-                        enabled=0,  # , clicked_fn=lambda n=network, a=agent: send_rated_event(n, a, 0)
-                    )
                     # ui.Button(
                     #     name="show-systems",
                     #     width=30,
                     #     clicked_fn=lambda agent=agent: self._show_context(agent),
                     # )
-                    ui.Button(
-                        name="Copy-text",
-                        width=40,
-                        clicked_fn=lambda a=agent: self.copy_text(self._get_copy_text(a)),
-                    )
                     ui.Spacer()
                     ui.Button(name="delete", width=30, clicked_fn=lambda n=network, a=agent: self.delete_agent(n, a))
                     ui.Button(

@@ -22,11 +22,16 @@ def resolve_document_number(document_number: str) -> Dict[str, Any]:
         }
 
     idxs = cat.get("index", {}).get("by_document_number", {}).get(document_number, [])
-    prim_paths = [cat["items"][i]["prim_path"] for i in idxs]
+    raw_paths = [cat["items"][i].get("prim_path") for i in idxs]
+    prim_paths = [p for p in raw_paths if p and isinstance(p, str) and p.strip()]
 
     print("[resolve_document_number] input:", document_number)
     print("[resolve_document_number] by_document_number keys sample:", list(cat.get("index", {}).get("by_document_number", {}).keys())[:10])
     print("[resolve_document_number] matched idxs:", idxs)
+    print("[resolve_document_number] raw_paths:", raw_paths)
+    print("[resolve_document_number] valid prim_paths:", prim_paths)
+
+    not_in_scene = len(idxs) > 0 and len(prim_paths) == 0
 
     return {
         "ok": True,
@@ -34,10 +39,15 @@ def resolve_document_number(document_number: str) -> Dict[str, Any]:
         "query_value": document_number,
         "count": len(prim_paths),
         "prim_paths": prim_paths,
+        "affected_paths": prim_paths,
         "requires_clarification": False,
         "can_select": len(prim_paths) > 0,
         "recommended_action": "select_resolved_paths" if prim_paths else "report_not_found",
         "undo_hint": "Selection is non-destructive." if prim_paths else "",
+        "warnings": (
+            [f"'{document_number}' is in the catalog but has no scene path — it may not be loaded in the current stage."]
+            if not_in_scene else []
+        ),
     }
 
 
@@ -107,7 +117,9 @@ def resolve_targets(
             "candidate_groups": [],
             "requires_clarification": False,
             "recommended_action": "select_or_apply" if r.get("prim_paths") else "none",
-            "warnings": [] if r.get("prim_paths") else [f"No matches found for document number {document_number}."],
+            "warnings": r.get("warnings") or (
+                [] if r.get("prim_paths") else [f"No matches found for document number {document_number}."]
+            ),
         }
 
     t_search = time.perf_counter()
