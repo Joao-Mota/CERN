@@ -396,6 +396,12 @@ class CERNToolModifier(NetworkModifier):
             self._process_fallback_tool_call(network, node, parsed)
             return True
 
+        if intent.operation == OperationType.SEARCH:
+            if self._ops and self._ops.can_handle("cern.scene.search_text"):
+                result = self._ops.dispatch("cern.scene.search_text", {"query": query})
+                self._process_search_result(network, node, {"query": query}, result)
+                return True
+
         return False
     
     def _maybe_handle_semantic_intent(self, network, node) -> bool:
@@ -816,6 +822,63 @@ class CERNToolModifier(NetworkModifier):
 
         self._set_node_reply(node, reply_text, network)
 
+    def _process_search_result(self, network, node, args: dict, result: dict):
+        """
+        Handle search results — format a friendly reply.
+        The search itself already emitted a SEARCH_PERFORMED event that
+        updates the hierarchy tree.  We just need to tell the user what
+        was found.
+        """
+        self._short_circuit_fired = True
+
+        query = self._extract_query_from_args(args) or result.get("query") or "your query"
+        count = result.get("count", len(result.get("results", [])))
+        affected_paths = result.get("affected_paths", [])
+        classification = result.get("classification")
+        candidate_groups = result.get("candidate_groups", [])
+
+        if not result.get("ok"):
+            reply_text = f"I couldn't search for '{query}' — the catalog may not be loaded."
+        elif count == 0:
+            suggestion = result.get("suggestion")
+            if suggestion:
+                reply_text = f"I couldn't find any matches for '{query}'. Did you mean \"{suggestion}\"?"
+            else:
+                reply_text = f"I couldn't find any matches for '{query}'."
+        elif count == 1:
+            # Single result — mention it specifically
+            results = result.get("results", [])
+            if results:
+                item = results[0]
+                name = item.get("definition") or item.get("document_number") or item.get("prim_path", "")
+                reply_text = f"I found one match for '{query}': {name}. The tree view has been updated."
+            else:
+                reply_text = f"I found 1 match for '{query}'. The tree view has been updated."
+        elif count <= 10:
+            # Small number — list the group labels if available
+            if candidate_groups:
+                group_names = [g.get("label", "") for g in candidate_groups[:5] if g.get("label")]
+                if group_names:
+                    names_text = ", ".join(group_names)
+                    reply_text = (
+                        f"I found {count} matches for '{query}': {names_text}. "
+                        f"The tree view has been updated to show them."
+                    )
+                else:
+                    reply_text = f"I found {count} matches for '{query}'. The tree view has been updated to show them."
+            else:
+                reply_text = f"I found {count} matches for '{query}'. The tree view has been updated to show them."
+        else:
+            # Many results
+            reply_text = (
+                f"I found {count} matches for '{query}'. "
+                f"The tree view has been updated to show them. "
+                f"You can narrow the results by being more specific, or select items from the tree."
+            )
+
+        self._set_node_reply(node, reply_text, network)
+        print(f"[CERNToolModifier] search reply: {reply_text}")
+
     def _process_structured_tool_call(self, network: RunnableNetwork, node: RunnableNode, tool_call: dict):
         t0 = time.perf_counter()
         print(f"[TIMING] _process_structured_tool_call:start tool_call={tool_call}")
@@ -870,6 +933,13 @@ class CERNToolModifier(NetworkModifier):
                 "warnings": [f"Unknown tool: {name}"],
                 "meta": {"tool": name},
             }
+
+        # Special handling for search — format a friendly reply and don't
+        # try to execute a scene action
+        if name in ("cern.search.text", "cern.scene.search_text"):
+            self._process_search_result(network, node, args, result)
+            print(f"[TIMING] _process_structured_tool_call total {time.perf_counter() - t0:.3f}s")
+            return
 
         t_result = time.perf_counter()
         self._process_result(network, node, name, args, result)

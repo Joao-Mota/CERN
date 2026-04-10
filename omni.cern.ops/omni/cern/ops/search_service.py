@@ -281,6 +281,9 @@ def _score_candidate(
 ) -> float:
     score = 0.0
 
+    # Track which query tokens matched at least one field
+    matched_q_tokens: set = set()
+
     for field, weight in FIELD_WEIGHTS.items():
         if not isinstance(weight, (int, float)):
             continue
@@ -293,6 +296,7 @@ def _score_candidate(
             if not qt:
                 continue
             if qt in text:
+                matched_q_tokens.add(qt)
                 tok_id = token_to_id.get(qt)
                 df_val = 1
                 if tok_id is not None:
@@ -305,6 +309,26 @@ def _score_candidate(
 
                 rarity_bonus = 1.0 / df_val
                 score += float(weight) * (1.0 + 5.0 * rarity_bonus)
+
+    # Strong bonus for matching ALL query tokens.
+    # If the user said "warm dipole magnets" (3 tokens), an item matching
+    # all 3 should score dramatically higher than one matching just 1.
+    n_query = len(q_tokens)
+    n_matched = len(matched_q_tokens)
+
+    if n_query > 1 and n_matched > 0:
+        match_ratio = n_matched / n_query
+
+        if n_matched == n_query:
+            # All tokens matched — strong bonus
+            score *= 3.0
+        elif match_ratio >= 0.66:
+            # Most tokens matched — moderate bonus
+            score *= 1.5
+        else:
+            # Less than 2/3 of tokens matched — heavy penalty
+            # This pushes partial matches far down the ranking
+            score *= 0.15
 
     qnorm = _norm_text(" ".join(q_tokens))
     if qnorm:
@@ -386,6 +410,27 @@ def _try_exact_identifier_match(cat: Dict[str, Any], query: str) -> Optional[Dic
 
     return None
 
+def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]:
+    q = (query or "").strip()
+    hints = [
+        f'Specify a type for "{q}"',
+        f'Specify a sector or area for "{q}"',
+        f'Specify a parent assembly for "{q}"',
+    ]
+
+    labels = [g.get("label") for g in candidate_groups[:3] if g.get("label")]
+    for label in labels:
+        hints.append(f'Use a more specific name like "{label}"')
+
+    # remove duplicates while preserving order
+    out = []
+    seen = set()
+    for h in hints:
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out[:5]
+
 
 def _classify_search_result(
     query: str,
@@ -430,6 +475,7 @@ def _classify_search_result(
     )
 
     if broad_count:
+        hints = _make_narrowing_hints(query, candidate_groups)
 
         if dominant_group and total_results <= 300 and intent in (low_risk_intents | scene_apply_intents):
             return {
@@ -441,6 +487,7 @@ def _classify_search_result(
                 ),
                 "suggestion": top_label,
                 "broad_query": True,
+                "narrowing_hints": hints,
                 "match_count": total_results,
                 "broad_scope": "coherent_many",
                 "safe_to_apply": True,
@@ -456,6 +503,7 @@ def _classify_search_result(
             ),
             "suggestion": top_label,
             "broad_query": True,
+            "narrowing_hints": hints,
             "match_count": total_results,
             "broad_scope": "coherent_many" if dominant_group else "mixed_many",
             "safe_to_apply": False,
@@ -658,6 +706,14 @@ def search_text(
         scored.append((score, item_idx, item))
 
     scored.sort(key=lambda x: (-x[0], index["item_depths"][x[1]], x[2].get("prim_path", "")))
+
+    # Drop weak partial matches: if the query has multiple tokens, remove
+    # results that score less than 20% of the best result.  This eliminates
+    # items that matched only 1 of 3 query words.
+    if scored and len(scoring_tokens) > 1:
+        best_score = scored[0][0]
+        min_threshold = best_score * 0.2
+        scored = [(s, idx, item) for s, idx, item in scored if s >= min_threshold]
 
     t_score = time.perf_counter()
     print(f"[TIMING] search_text:scoring took {t_score - t_candidates:.3f}s scored={len(scored)}")

@@ -22,12 +22,10 @@ from .camera import (
     _compute_prims_centroid_and_radius,
     _compute_target_camera_pose_no_rotation,
     _compute_prims_bbox_centroid_extents_radius,
-    _compute_target_camera_pose_corner_above,
     _get_active_camera_path,
     _animate_camera_to,
     _build_scene_bbox_lists,
     _pick_best_camera_position,
-    _pick_best_camera_position_gpu,
 )
 
 CAMERA_ANIMATION_ENABLED = True
@@ -215,12 +213,7 @@ def focus_on(prim_paths: List[str]) -> Dict[str, Any]:
             pose = _capture_camera_pose(stage)
             current_cam_pos = Gf.Vec3d(*pose["translate"]) if pose else None
 
-            # Use GPU-based scoring: tests top heuristic candidates with
-            # instance segmentation to find the position with the best
-            # actual visibility of the target.
-            target_pos = await _pick_best_camera_position_gpu(
-                stage=stage,
-                camera_path=camera_path,
+            target_pos = _pick_best_camera_position(
                 centroid=centroid,
                 extents=extents,
                 radius=radius,
@@ -228,17 +221,8 @@ def focus_on(prim_paths: List[str]) -> Dict[str, Any]:
                 occlusion_boxes=occlusion_boxes,
                 current_cam_pos=current_cam_pos,
             )
-
             if target_pos is None:
-                # Fallback to heuristic-only
-                target_pos = _pick_best_camera_position(
-                    centroid=centroid,
-                    extents=extents,
-                    radius=radius,
-                    containment_boxes=containment_boxes,
-                    occlusion_boxes=occlusion_boxes,
-                    current_cam_pos=current_cam_pos,
-                )
+                return
 
             print(
                 f"[focus_on] camera={camera_path} centroid={centroid} "
@@ -448,18 +432,13 @@ def _auto_frame(prim_paths: List[str]) -> None:
                 st.undo_stack[-1].camera_pose_after = _capture_camera_pose(stage)
         except Exception as e:
             print(f"[auto_frame] failed: {e}")
-    
-        try:
-            asyncio.ensure_future(_run())
-        except Exception as e:
-            import traceback
-            print(f"[focus_on] failed to schedule animation: {e}")
-            traceback.print_exc()
-            return {
-                "ok": False,
-                "warnings": [f"Could not schedule camera focus animation: {e}"],
-                "affected_paths": list(prim_paths or []),
-            }
+
+    try:
+        asyncio.ensure_future(_run())
+    except Exception as e:
+        import traceback
+        print(f"[auto_frame] failed to schedule animation: {e}")
+        traceback.print_exc()
 
 
 

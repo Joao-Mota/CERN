@@ -26,6 +26,7 @@ from .catalog_service import (
 )
 from .resolver import resolve_document_number, resolve_targets
 from .search_service import search_text
+from . import state as ops_state
 from .selection_service import (
     get_current_selection_parent_paths,
     get_current_selection_paths,
@@ -306,7 +307,22 @@ class CernOpsAPI:
         max_results: int | None = None,
         action_intent: str | None = None,
     ) -> Dict[str, Any]:
-        return search_text(query, max_results=max_results, action_intent=action_intent)
+        result = search_text(query, max_results=max_results, action_intent=action_intent)
+
+        # Emit search event so the hierarchy tree can filter itself
+        if result.get("ok"):
+            ops_state.emit(
+                ops_state.SEARCH_PERFORMED,
+                {
+                    "query": query,
+                    "results": result.get("results", []),
+                    "affected_paths": result.get("affected_paths", []),
+                    "count": result.get("count", 0),
+                    "classification": result.get("classification"),
+                },
+            )
+
+        return result
 
 
     # Task CSV

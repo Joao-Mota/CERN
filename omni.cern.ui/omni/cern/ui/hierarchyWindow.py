@@ -34,6 +34,13 @@ TREE_STYLE = {
     },
 }
 
+DEBUG_TREE_SCROLL = True
+
+
+def _debug_tree(message: str):
+    if DEBUG_TREE_SCROLL:
+        print(f"[HierarchyWindow] {message}")
+
 def _prim_name(path: str) -> str:
     if not path:
         return ""
@@ -305,6 +312,9 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
                 def _toggle(i=item, e=expanded):
                     if self._tree is None:
                         return
+                    if self._window is not None:
+                        self._window.set_item_expanded(i, not e)
+                        return
                     try:
                         self._tree.set_expanded(i, not e, False)
                     except Exception:
@@ -488,6 +498,7 @@ class HierarchyWindow:
         self._selected_result_path = None
         self._syncing_tree_from_scene = False
         self._syncing_scene_from_tree = False
+        self._expanded_paths = set()
 
         self._window = ui.Window(title, width=460, height=760)
 
@@ -523,7 +534,8 @@ class HierarchyWindow:
                     height=ui.Fraction(1),
                     horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
                     vertical_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
-                ):
+                ) as tree_scroll:
+                    self._tree_scroll = tree_scroll
                     self._tree = ui.TreeView(
                         self._model,
                         delegate=self._delegate,
@@ -572,6 +584,7 @@ class HierarchyWindow:
         self._query_field = None
         self._status_label = None
         self._counts_label = None
+        self._tree_scroll = None
         self._window = None
 
     def get_query_text(self) -> str:
@@ -624,41 +637,103 @@ class HierarchyWindow:
             current = _parent_path(current)
 
         for item in reversed(chain):
-            self._tree.set_expanded(item, True, False)
+            self.set_item_expanded(item, True)
+
+    def set_item_expanded(self, item, expanded: bool):
+        if item is None or self._tree is None:
+            return
+
+        prim_path = item.data.get("prim_path")
+        if prim_path:
+            if expanded:
+                self._expanded_paths.add(prim_path)
+            else:
+                self._expanded_paths.discard(prim_path)
+
+        try:
+            self._tree.set_expanded(item, expanded, False)
+        except Exception:
+            _debug_tree(f"set_expanded failed for {prim_path} -> {expanded}")
+
+    def _get_visible_row_index(self, prim_path: str):
+        if self._model is None:
+            return None
+
+        visible_index = -1
+
+        def visit(item):
+            nonlocal visible_index
+            visible_index += 1
+
+            item_path = item.data.get("prim_path")
+            if item_path == prim_path:
+                return visible_index
+
+            children = self._model.get_item_children(item) or []
+            if not children:
+                return None
+
+            is_expanded = self._tree.keep_expanded or (item_path in self._expanded_paths)
+            if not is_expanded:
+                return None
+
+            for child in children:
+                found = visit(child)
+                if found is not None:
+                    return found
+            return None
+
+        for root in self._model.get_item_children(None) or []:
+            found = visit(root)
+            if found is not None:
+                return found
+
+        return None
 
     def _sync_tree_from_scene_selection(self):
         if self._syncing_scene_from_tree:
+            _debug_tree("Skipping scene->tree sync because selection came from the tree")
             return
 
         ctx = omni.usd.get_context()
         if not ctx:
+            _debug_tree("No USD context during scene->tree sync")
             return
 
         selected_paths = ctx.get_selection().get_selected_prim_paths()
+        _debug_tree(f"Scene selection changed: {selected_paths}")
         if not selected_paths:
             self._syncing_tree_from_scene = True
             try:
                 self._tree.clear_selection()
             finally:
                 self._syncing_tree_from_scene = False
+            _debug_tree("Cleared tree selection because the scene selection is empty")
             return
 
         selected_path = selected_paths[0]
 
         if self._model.get_item_by_path(selected_path) is None and self.get_query_text():
+            _debug_tree(
+                f"Selected path {selected_path} is hidden by search filter, clearing filter"
+            )
             self._query_field.model.set_value("")
             self._apply_search_filter([])
             self._tree.keep_expanded = False
 
         target_path = self._find_best_tree_path(selected_path)
         if not target_path:
+            _debug_tree(f"No tree path found for selected scene path {selected_path}")
             return
 
+        _debug_tree(f"Resolved scene selection {selected_path} to tree path {target_path}")
         target_item = self._model.get_item_by_path(target_path)
         if target_item is None:
+            _debug_tree(f"Tree item for {target_path} is missing from the model")
             return
 
         self._expand_to_tree_path(target_path)
+        _debug_tree(f"Expanded ancestors for {target_path}")
 
         self._syncing_tree_from_scene = True
         try:
@@ -667,6 +742,7 @@ class HierarchyWindow:
         finally:
             self._syncing_tree_from_scene = False
 
+        _debug_tree(f"Selected tree item for {target_path}, requesting scroll")
         self._scroll_tree_to_path(target_path)
         self._selected_result_path = target_path
 
@@ -691,25 +767,75 @@ class HierarchyWindow:
             pass
 
     def _scroll_tree_to_path(self, prim_path: str):
+        _debug_tree(f"Starting async tree scroll for {prim_path}")
         asyncio.ensure_future(self._scroll_tree_to_path_async(prim_path))
 
     async def _scroll_tree_to_path_async(self, prim_path: str):
-        try:
-            self._tree.dirty_widgets()
-        except Exception:
-            pass
+        app = omni.kit.app.get_app()
+        did_set_scroll = False
 
-        await omni.kit.app.get_app().next_update_async()
-        await omni.kit.app.get_app().next_update_async()
+        for attempt in range(12):
+            try:
+                self._tree.dirty_widgets()
+            except Exception:
+                _debug_tree(f"dirty_widgets() failed on attempt {attempt + 1} for {prim_path}")
 
-        row_widget = self._delegate.get_widget_by_path(prim_path)
-        if row_widget is None:
+            await app.next_update_async()
+
+            row_index = self._get_visible_row_index(prim_path)
+            if row_index is not None and self._tree_scroll is not None:
+                try:
+                    row_height = 22
+                    viewport_height = max(float(self._tree_scroll.computed_height), row_height)
+                    desired_scroll = max(
+                        0.0,
+                        row_index * row_height - (viewport_height - row_height) * 0.5,
+                    )
+                    scroll_max = max(float(self._tree_scroll.scroll_y_max), 0.0)
+                    clamped_scroll = min(desired_scroll, scroll_max)
+
+                    if desired_scroll > 0.0 and scroll_max <= 0.0:
+                        _debug_tree(
+                            f"Scroll attempt {attempt + 1}: row {row_index} needs scroll "
+                            f"but scroll_y_max is still 0, waiting for layout"
+                        )
+                    else:
+                        self._tree_scroll.scroll_y = clamped_scroll
+                        did_set_scroll = True
+                        try:
+                            self._tree.dirty_widgets()
+                        except Exception:
+                            _debug_tree(
+                                f"Scroll attempt {attempt + 1}: dirty_widgets after scroll failed for {prim_path}"
+                            )
+                        await app.next_update_async()
+                        _debug_tree(
+                            f"Scroll attempt {attempt + 1}: set scroll_y={self._tree_scroll.scroll_y} "
+                            f"for row {row_index} (max={scroll_max})"
+                        )
+                except Exception:
+                    _debug_tree(
+                        f"Scroll attempt {attempt + 1}: direct ScrollingFrame scroll failed for {prim_path}"
+                    )
+
+            row_widget = self._delegate.get_widget_by_path(prim_path)
+            if row_widget is None:
+                if did_set_scroll:
+                    _debug_tree(
+                        f"Scroll attempt {attempt + 1}: waiting for row widget after direct scroll for {prim_path}"
+                    )
+                else:
+                    _debug_tree(f"Scroll attempt {attempt + 1}: no row widget yet for {prim_path}")
+                continue
+
+            try:
+                row_widget.scroll_here_y(0.5)
+                _debug_tree(f"Scroll attempt {attempt + 1}: scrolled {prim_path} to center")
+            except Exception:
+                _debug_tree(f"Scroll attempt {attempt + 1}: scroll_here_y failed for {prim_path}")
             return
 
-        try:
-            row_widget.scroll_here_y(0.5)
-        except Exception:
-            pass
+        _debug_tree(f"Gave up scrolling {prim_path}: row widget never became available")
 
     def _get_stage_and_prim(self, prim_path: str):
         ctx = omni.usd.get_context()
@@ -812,6 +938,26 @@ class HierarchyWindow:
             self._tree.keep_expanded = False
 
     def _on_ops_event(self, event_name, payload):
+        if event_name == ops_state.SEARCH_PERFORMED:
+            results = (payload or {}).get("results", [])
+            query = (payload or {}).get("query", "")
+            count = (payload or {}).get("count", len(results))
+
+            self._apply_search_filter(results)
+            self._tree.keep_expanded = bool(results)
+
+            # Update the search field to show what was searched
+            try:
+                self._query_field.model.set_value(query)
+            except Exception:
+                pass
+
+            if results:
+                self._status_label.text = f"Found {count} result(s) for '{query}'."
+            else:
+                self._status_label.text = f"No results found for '{query}'."
+            return
+
         if event_name in (
             ops_state.CATALOG_STATUS_CHANGED,
             ops_state.RESET,

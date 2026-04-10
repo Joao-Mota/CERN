@@ -7,6 +7,7 @@ WORKSET_CHANGED = "workset_changed"
 WORKSETS_CHANGED = "worksets_changed"
 VIEW_STATE_CHANGED = "view_state_changed"
 UNDO_REDO_CHANGED = "undo_redo_changed"
+SEARCH_PERFORMED = "search_performed"
 RESET = "reset"
 
 Listener = Callable[[str, Dict[str, Any]], None]

@@ -1,7 +1,8 @@
+import asyncio
+
 import omni.ui as ui
 import omni.usd
 import omni.kit.app
-import carb
 from pxr import Sdf
 from omni.cern.ops import api as ops_api
 
@@ -13,11 +14,8 @@ def _prim_name(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Task type → selection outline color mapping
+# Task type → outline color mapping
 # ---------------------------------------------------------------------------
-# Colors are (R, G, B) floats in [0, 1].
-# The task type is matched case-insensitively against WORKTYPE_PROJECT
-# and also against keywords in the task NAME.
 
 TASK_TYPE_COLORS = {
     "removal":        (0.9, 0.2, 0.2),    # red
@@ -28,9 +26,16 @@ TASK_TYPE_COLORS = {
     "transport":      (0.4, 0.6, 1.0),    # blue
 }
 
-DEFAULT_OUTLINE_COLOR = (1.0, 0.6, 0.0)   # orange — Omniverse default
+CONTENT_SPACING = 0
+SECTION_SPACING = 0
+TASK_LIST_SPACING = 3
+TASK_CARD_HEIGHT = 56
+TASK_BUTTON_HEIGHT = 52
+ASSEMBLY_CARD_MIN_HEIGHT = 164
+BLOCK_SPACING = 8
+SECTION_BLOCK_SPACING = 8
 
-_OUTLINE_SETTINGS_PATH = "/persistent/app/viewport/outline/color"
+DEFAULT_OUTLINE_COLOR = (1.0, 0.6, 0.0)
 
 
 def _classify_task_type(task: dict) -> str:
@@ -41,12 +46,10 @@ def _classify_task_type(task: dict) -> str:
     worktype = (task.get("WORKTYPE_PROJECT") or "").strip().lower()
     name = (task.get("NAME") or "").strip().lower()
 
-    # Check worktype first
     for key in TASK_TYPE_COLORS:
         if key in worktype:
             return key
 
-    # Then check task name for keywords
     for key in TASK_TYPE_COLORS:
         if key in name:
             return key
@@ -55,21 +58,8 @@ def _classify_task_type(task: dict) -> str:
 
 
 def _get_task_color(task: dict):
-    """Get the (R, G, B) color for a task based on its type."""
     task_type = _classify_task_type(task)
     return TASK_TYPE_COLORS.get(task_type, DEFAULT_OUTLINE_COLOR)
-
-
-def _set_selection_outline_color(r: float, g: float, b: float):
-    """Change the viewport selection outline color."""
-    settings = carb.settings.get_settings()
-    settings.set(_OUTLINE_SETTINGS_PATH, [r, g, b, 1.0])
-
-
-def _reset_selection_outline_color():
-    """Reset to default Omniverse outline color."""
-    r, g, b = DEFAULT_OUTLINE_COLOR
-    _set_selection_outline_color(r, g, b)
 
 
 class InfoWindow:
@@ -88,25 +78,34 @@ class InfoWindow:
         self._selected_task = None
         self._selected_task_id = None
 
+        self._rebuild_task = None
+
+        ctx = omni.usd.get_context()
+        self._task_selection_group = ctx.register_selection_group() if ctx else 0
+
         self._update_sub = omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(
             self._on_update,
             name="omni.cern.ui.info_window.update",
         )
 
         with self._window.frame:
-            with ui.VStack(spacing=4):
-                ui.Separator(height=4)
-
+            with ui.VStack(spacing=0):
                 self._scroll = ui.ScrollingFrame(
                     horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
                     vertical_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
                 )
                 with self._scroll:
-                    self._content = ui.VStack(spacing=6)
+                    self._content = ui.VStack(spacing=CONTENT_SPACING)
 
         self.refresh(force=True)
 
     def destroy(self):
+        try:
+            if self._rebuild_task and not self._rebuild_task.done():
+                self._rebuild_task.cancel()
+        except Exception:
+            pass
+
         try:
             self._update_sub = None
         except Exception:
@@ -121,6 +120,18 @@ class InfoWindow:
     def _on_update(self, _event):
         self.refresh()
 
+    async def _rebuild_content_next_frame(self):
+        try:
+            await omni.kit.app.get_app().next_update_async()
+            self._rebuild_content()
+        finally:
+            self._rebuild_task = None
+
+    def _schedule_rebuild(self):
+        if self._rebuild_task and not self._rebuild_task.done():
+            return
+        self._rebuild_task = asyncio.ensure_future(self._rebuild_content_next_frame())
+
     def refresh(self, force=False):
         selected_path = self._get_selected_prim_path()
 
@@ -129,10 +140,11 @@ class InfoWindow:
 
         self._ensure_catalog_cache()
 
-        # Clear task selection when switching objects
         if selected_path != self._selected_prim_path:
-            if self._selected_task_id is not None:
-                _reset_selection_outline_color()
+            # Clear group from old path and deselect task
+            if self._selected_task_id is not None and self._selected_prim_path:
+                self._clear_task_group_from_path(self._selected_prim_path)
+                self._reset_outline_width()
             self._selected_task = None
             self._selected_task_id = None
 
@@ -185,6 +197,71 @@ class InfoWindow:
             return
 
         selection.set_selected_prim_paths([prim_path], True)
+
+    def _set_task_outline_color(self, color):
+        ctx = omni.usd.get_context()
+        if ctx is None or not self._task_selection_group:
+            return
+
+        r, g, b = color
+
+        try:
+            ctx.set_selection_group_outline_color(self._task_selection_group, [r, g, b, 1.0])
+        except TypeError:
+            ctx.set_selection_group_outline_color(self._task_selection_group, r, g, b, 1.0)
+
+        # Thicker outline when task is active
+        import carb
+        settings = carb.settings.get_settings()
+        settings.set("/persistent/app/viewport/outline/width", 8)
+
+        # Important: disable the fill/tint completely
+        try:
+            ctx.set_selection_group_shade_color(self._task_selection_group, [0.0, 0.0, 0.0, 0.0])
+        except TypeError:
+            ctx.set_selection_group_shade_color(self._task_selection_group, 0.0, 0.0, 0.0, 0.0)
+
+    def _reset_outline_width(self):
+        """Reset outline width back to default."""
+        import carb
+        settings = carb.settings.get_settings()
+        settings.set("/persistent/app/viewport/outline/width", 2)
+
+    def _apply_task_group_to_current_selection(self, enabled: bool):
+        ctx = omni.usd.get_context()
+        if ctx is None:
+            return
+
+        selection = ctx.get_selection()
+        if selection is None:
+            return
+
+        paths = selection.get_selected_prim_paths()
+        if not paths:
+            return
+
+        group_id = self._task_selection_group if enabled else 0
+
+        for path in paths:
+            try:
+                ctx.set_selection_group(group_id, path)
+            except TypeError:
+                ctx.set_selection_group(path, group_id)
+
+    def _clear_task_group_from_path(self, path: str):
+        if not path:
+            return
+
+        ctx = omni.usd.get_context()
+        if ctx is None:
+            return
+
+        try:
+            ctx.set_selection_group(0, path)
+        except TypeError:
+            ctx.set_selection_group(path, 0)
+        except Exception:
+            pass
 
     def _ensure_catalog_cache(self):
         try:
@@ -291,23 +368,39 @@ class InfoWindow:
                 ui.Label("Select an object in the viewport or from the controls window.", word_wrap=True)
                 return
 
-            assembly_text = "Assembly: -"
-            if self._assembly_item:
-                assembly_def = self._assembly_item.get("definition") or "Unknown"
-                assembly_doc = self._assembly_item.get("document_number") or "No document number"
-                assembly_text = f"Assembly: {assembly_def} ({assembly_doc})"
-
-            ui.Label(assembly_text, height=24, style={"color": 0xFFCCCCCC})
-
             item = self._selected_item
             if not item:
-                ui.Spacer(height=6)
                 ui.Label("No catalog entry matched this selection.", word_wrap=True)
                 return
 
-            # PLM collapsible section
-            with ui.CollapsableFrame("PLM", collapsed=True):
-                with ui.VStack(spacing=4):
+            # -------------------------
+            # Tasks first
+            # -------------------------
+            element_layout_name = item.get("element_layout_name")
+            tasks = ops_api.get_tasks_for_element(
+                element_name=element_layout_name,
+            )
+
+            # -------------------------
+            # Assembly info
+            # -------------------------
+            if self._assembly_item:
+                self._build_assembly_card(self._assembly_item)
+
+            if tasks:
+                ui.Spacer(height=BLOCK_SPACING)
+                with ui.CollapsableFrame(f"Tasks ({len(tasks)})", collapsed=False):
+                    with ui.VStack(spacing=TASK_LIST_SPACING):
+                        for task in tasks:
+                            self._build_task_row(task)
+
+            # -------------------------
+            # PLM block
+            # -------------------------
+            if self._assembly_item or tasks:
+                ui.Spacer(height=BLOCK_SPACING)
+            with ui.CollapsableFrame("PLM", collapsed=True, height=0):
+                with ui.VStack(spacing=SECTION_SPACING):
                     self._add_row("Type", item.get("type"))
                     self._add_row("Document Number", item.get("document_number"))
                     self._add_row("Version", item.get("version"))
@@ -330,8 +423,9 @@ class InfoWindow:
             ]
 
             if self._has_any_value(item, layout_keys):
-                with ui.CollapsableFrame("Layout", collapsed=True):
-                    with ui.VStack(spacing=4):
+                ui.Spacer(height=SECTION_BLOCK_SPACING)
+                with ui.CollapsableFrame("Layout", collapsed=True, height=0):
+                    with ui.VStack(spacing=SECTION_SPACING):
                         self._add_row("Element Anchor", item.get("element_anchor"))
                         self._add_row("Element DCUM Start", item.get("element_dcum_start"))
                         self._add_row("Element DCUM End", item.get("element_dcum_end"))
@@ -339,7 +433,6 @@ class InfoWindow:
                         self._add_row("Element Layout Name", item.get("element_layout_name"))
                         self._add_row("Element Layout Type", item.get("element_layout_type_name"))
                         self._add_row("Element Machine", item.get("element_machine"))
-
                         self._add_row("Layout Anchor", item.get("layout_anchor"))
                         self._add_row("Layout Valid From Day", item.get("layout_dcum_valid_from_day"))
                         self._add_row("Layout Valid From Tag", item.get("layout_dcum_valid_from_tag"))
@@ -362,130 +455,209 @@ class InfoWindow:
                         self._add_row("Model Transform ID", item.get("layout_model_transform_id"))
                         self._add_row("Model Transform Name", item.get("layout_model_transform_name"))
 
-            element_layout_name = item.get("element_layout_name")
+            region_keys = [
+                "region_fullname", "region_cell", "region_floor",
+                "region_side", "region_ip", "region_s_start", "region_s_end",
+            ]
 
-            tasks = ops_api.get_tasks_for_element(
-                element_name=element_layout_name,
-            )
-
-            if tasks:
-                with ui.CollapsableFrame(f"Tasks ({len(tasks)})", collapsed=False):
-                    with ui.VStack(spacing=2):
-                        for task in tasks:
-                            self._build_task_row(task)
+            if self._has_any_value(item, region_keys):
+                ui.Spacer(height=SECTION_BLOCK_SPACING)
+                with ui.CollapsableFrame("Region", collapsed=True, height=0):
+                    with ui.VStack(spacing=SECTION_SPACING):
+                        self._add_row("Region Full Name", item.get("region_fullname"))
+                        self._add_row("Region Cell", item.get("region_cell"))
+                        self._add_row("Region Floor", item.get("region_floor"))
+                        self._add_row("Region Side", item.get("region_side"))
+                        self._add_row("Region IP", item.get("region_ip"))
+                        self._add_row("Region S Start", item.get("region_s_start"))
+                        self._add_row("Region S End", item.get("region_s_end"))
 
     def _build_task_row(self, task: dict):
-        """Build a clickable task row with color indicator."""
         task_id = task.get("ID", "")
         task_name = (task.get("NAME") or "Unnamed task").strip()
         task_type = _classify_task_type(task)
         color = _get_task_color(task)
-        is_selected = (self._selected_task_id == task_id)
+        is_selected = bool(task_id and self._selected_task_id and self._selected_task_id == task_id)
 
-        # Color as 0xAARRGGBB for omni.ui
         color_int = (
             0xFF000000
-            | (int(color[0] * 255) << 16)
+            | (int(color[2] * 255) << 16)
             | (int(color[1] * 255) << 8)
-            | int(color[2] * 255)
+            | int(color[0] * 255)
         )
 
-        bg_color = 0xFF334A66 if is_selected else 0xFF2A2A2A
-        border_color = color_int if is_selected else 0xFF3A3A3A
+        duration = (task.get("DURATION") or "").strip()
 
-        with ui.ZStack(height=0):
-            # Background
+        line2_parts = []
+        if task_type:
+            line2_parts.append(task_type.capitalize())
+        if duration:
+            line2_parts.append(duration)
+
+        line2 = " • ".join(line2_parts)
+        display_text = task_name if not line2 else f"{task_name}\n{line2}"
+
+        bg = 0xFF444444 if is_selected else 0xFF2A2A2A
+        border = color_int if is_selected else 0xFF3A3A3A
+        text_color = 0xFFFFFFFF if is_selected else 0xFFEAEAEA
+
+        with ui.HStack(spacing=4, height=60):
             ui.Rectangle(
+                width=5,
                 style={
-                    "background_color": bg_color,
-                    "border_color": border_color,
-                    "border_width": 2 if is_selected else 1,
-                    "border_radius": 4,
+                    "background_color": color_int,
+                    "border_radius": 2,
                 },
             )
 
-            with ui.VStack(spacing=2):
-                ui.Spacer(height=4)
-
-                with ui.HStack(spacing=6, height=20):
-                    ui.Spacer(width=6)
-
-                    # Color dot indicating task type
-                    with ui.ZStack(width=12, height=12):
-                        ui.Circle(
-                            radius=6,
-                            style={"background_color": color_int, "border_width": 0},
-                        )
-                    ui.Spacer(width=2)
-
-                    # Task name — clickable
-                    ui.Label(
-                        task_name,
-                        width=ui.Fraction(1),
-                        elided_text=True,
-                        style={
-                            "font_size": 13,
-                            "color": 0xFFFFFFFF if is_selected else 0xFFDADADA,
-                        },
-                    )
-
-                # Type label and duration
-                with ui.HStack(spacing=6, height=16):
-                    ui.Spacer(width=26)
-                    if task_type:
-                        ui.Label(
-                            task_type.capitalize(),
-                            width=80,
-                            style={"font_size": 11, "color": color_int},
-                        )
-
-                    duration = (task.get("DURATION") or "").strip()
-                    if duration:
-                        ui.Label(
-                            duration,
-                            width=60,
-                            style={"font_size": 11, "color": 0xFF888888},
-                        )
-
-                    responsible = (task.get("TECHNICAL_RESPONSIBLE") or "").strip()
-                    if responsible:
-                        ui.Label(
-                            responsible,
-                            width=ui.Fraction(1),
-                            elided_text=True,
-                            style={"font_size": 11, "color": 0xFF888888},
-                        )
-
-                ui.Spacer(height=4)
-
-            # Invisible click area covering the whole row
-            ui.InvisibleButton(
+            ui.Button(
+                display_text,
                 width=ui.Fraction(1),
-                height=0,
+                height=60,
                 clicked_fn=lambda t=task, tid=task_id: self._on_task_clicked(t, tid),
+                style={
+                    "Button": {
+                        "background_color": bg,
+                        "border_color": border,
+                        "border_width": 2 if is_selected else 1,
+                        "border_radius": 4,
+                        "color": text_color,
+                        "font_size": 12,
+                        "alignment": ui.Alignment.LEFT_TOP,
+                        "padding": 10,
+                    },
+                    "Button:hovered": {
+                        "background_color": 0xFF3A3A3A,
+                        "border_color": color_int,
+                        "border_width": 1,
+                        "border_radius": 4,
+                        "color": 0xFFFFFFFF,
+                        "font_size": 12,
+                        "alignment": ui.Alignment.LEFT_TOP,
+                        "padding": 10,
+                    },
+                },
+                tooltip=f"{task_name}\n{task_type.capitalize() if task_type else ''}\n{duration}".strip(),
             )
 
+    def _build_assembly_card(self, assembly_item: dict):
+        assembly_type = assembly_item.get("type") or "Unknown type"
+        assembly_title = (
+            assembly_item.get("element_description")
+            or assembly_item.get("definition")
+            or assembly_item.get("layout_description")
+            or _prim_name(assembly_item.get("prim_path") or "")
+            or "Assembly"
+        )
+        assembly_region = assembly_item.get("region_fullname") or ""
+        assembly_doc = assembly_item.get("document_number") or "No document number"
+        assembly_version = assembly_item.get("version") or "No version"
+        assembly_layout_name = assembly_item.get("element_layout_name") or "No layout name"
+        assembly_valid_from = assembly_item.get("layout_dcum_valid_from_day") or "Unknown"
+        assembly_expiry_date = assembly_item.get("layout_dcum_expiry_day") or "Open"
+        assembly_expiry_tag = assembly_item.get("layout_dcum_expiry_tag") or "No expiry tag"
+
+        with ui.ZStack(height=ASSEMBLY_CARD_MIN_HEIGHT):
+            ui.Rectangle(
+                style={
+                    "background_color": 0xFF332213,
+                    "border_color": 0xFF7B5931,
+                    "border_width": 1,
+                    "border_radius": 8,
+                }
+            )
+            with ui.VStack(spacing=10):
+                ui.Spacer(height=10)
+
+                with ui.HStack(height=52, spacing=12):
+                    ui.Spacer(width=12)
+                    with ui.VStack(width=ui.Fraction(1), spacing=2):
+                        ui.Label(
+                            assembly_title,
+                            word_wrap=True,
+                            style={"color": 0xFFF0F6FF, "font_size": 18},
+                        )
+                    with ui.ZStack(width=150, height=36):
+                        if assembly_region:
+                            ui.Label(
+                                assembly_region,
+                                word_wrap=False,
+                                elided_text=True,
+                                style={"color": 0xFFC4A786, "font_size": 13},
+                            )
+                        ui.Label(
+                            assembly_type,
+                            alignment=ui.Alignment.CENTER,
+                            word_wrap=True,
+                            style={"color": 0xFFD8E8F8, "font_size": 13},
+                        )
+                    ui.Spacer(width=12)
+
+                with ui.HStack(spacing=8, height=56):
+                    ui.Spacer(width=12)
+                    self._build_assembly_stat("Document Number", assembly_doc)
+                    self._build_assembly_stat("Version", assembly_version)
+                    self._build_assembly_stat("Layout Name", assembly_layout_name)
+                    ui.Spacer(width=12)
+
+                with ui.HStack(spacing=8, height=40):
+                    ui.Spacer(width=12)
+                    self._build_assembly_stat("Valid From", assembly_valid_from)
+                    self._build_assembly_stat("Expiry", assembly_expiry_date)
+                    self._build_assembly_stat("Expiry Tag", assembly_expiry_tag)
+                    ui.Spacer(width=12)
+
+                ui.Spacer(height=10)
+
+    def _build_assembly_stat(self, label: str, value: str):
+        with ui.ZStack(width=ui.Fraction(1)):
+            ui.Rectangle(
+                style={
+                    "background_color": 0xFF281A0E,
+                    "border_color": 0xFF5B4327,
+                    "border_width": 1,
+                    "border_radius": 6,
+                }
+            )
+            with ui.VStack(spacing=2):
+                ui.Spacer(height=6)
+                with ui.HStack():
+                    ui.Spacer(width=8)
+                    ui.Label(
+                        label,
+                        style={"color": 0xFFBA9D7E, "font_size": 11},
+                    )
+                    ui.Spacer(width=8)
+                with ui.HStack():
+                    ui.Spacer(width=8)
+                    ui.Label(
+                        str(value),
+                        word_wrap=True,
+                        style={"color": 0xFFF0F6FF, "font_size": 13},
+                    )
+                    ui.Spacer(width=8)
+                ui.Spacer(height=6)
+
     def _on_task_clicked(self, task: dict, task_id: str):
-        """Handle task selection — toggle and update outline color."""
         if self._selected_task_id == task_id:
-            # Deselect
             self._selected_task = None
             self._selected_task_id = None
-            _reset_selection_outline_color()
-            print(f"[InfoWindow] Deselected task, outline reset to default")
+            self._apply_task_group_to_current_selection(False)
+            self._reset_outline_width()
+            print("[InfoWindow] Deselected task, outline reset to default")
         else:
-            # Select
             self._selected_task = task
             self._selected_task_id = task_id
             color = _get_task_color(task)
-            _set_selection_outline_color(*color)
+            self._set_task_outline_color(color)
+            self._apply_task_group_to_current_selection(True)
             task_type = _classify_task_type(task)
             print(
                 f"[InfoWindow] Selected task '{task.get('NAME', '')}' "
                 f"type='{task_type}' color={color}"
             )
 
-        # Rebuild to update visual selection state
+        # Rebuild immediately so the visual state updates
         self._rebuild_content()
 
     def _add_section(self, title):
