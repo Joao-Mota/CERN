@@ -178,7 +178,7 @@ class IntentClassifier:
             - reset: restore normal scene/view state
             - workset_save: save current state / selection / view
             - workset_load: restore a saved state / selection / view
-            - search: locate or find components by description / identifier
+            - search: locate, find, or count components by description / identifier
             - help: user asks what the system can do
             - unknown: request is unclear or does not map reliably
 

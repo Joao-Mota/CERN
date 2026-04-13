@@ -18,7 +18,9 @@ class TaskProvider(ABC):
 
     Implementations must support:
       - loading/connecting to a data source
-      - querying tasks that match a scene element
+      - finding tasks by free text or exact ID
+      - exposing scene-target identifiers for a task
+      - querying tasks related to a scene element
       - basic status/stats reporting
     """
 
@@ -38,6 +40,34 @@ class TaskProvider(ABC):
         ...
 
     @abstractmethod
+    def search_tasks(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Search tasks by ID, name, description, or target metadata."""
+        ...
+
+    @abstractmethod
+    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Return one exact task by stable ID, or None if missing."""
+        ...
+
+    @abstractmethod
+    def get_task_targets(self, task_id: str) -> List[Dict[str, Any]]:
+        """
+        Return one or more scene target descriptors for the given task.
+
+        Each target dict may include keys such as:
+          - document_number
+          - layout_name
+          - element_layout_name
+          - prim_path
+          - prim_name
+          - query
+          - label
+
+        The ops layer can then resolve those identifiers into real USD prim paths.
+        """
+        ...
+
+    @abstractmethod
     def get_tasks_for_element(
         self,
         element_name: Optional[str] = None,
@@ -48,14 +78,7 @@ class TaskProvider(ABC):
         Return tasks related to a scene element.
 
         The provider should try to match against any of the given
-        identifiers.  At least one should be non-None.
-
-        Each returned task is a dict with at minimum:
-          - ID: task identifier
-          - NAME: human-readable task name
-          - START, FINISH, DURATION: scheduling info (if available)
-
-        Additional fields depend on the data source.
+        identifiers. At least one should be non-None.
         """
         ...
 
@@ -65,5 +88,5 @@ class TaskProvider(ABC):
         ...
 
     def close(self) -> None:
-        """Clean up resources.  Optional — not all providers need this."""
+        """Clean up resources. Optional — not all providers need this."""
         pass

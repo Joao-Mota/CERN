@@ -17,6 +17,11 @@ _ICONS_DIR = str(Path(__file__).parent / "icons")
 EXCLUDED_TYPE_NAMES = {"Mesh", "Scope", "Looks"}
 
 TREE_STYLE = {
+    "TreeView": {
+        "background_selected_color": ui.color("#2E3F55"),
+        # optional:
+        # "border_color": ui.color("#5A7CA5"),
+    },
     "TreeView:selected": {
         "background_color": ui.color("#334A66"),
     },
@@ -33,13 +38,6 @@ TREE_STYLE = {
         "border_radius": 2,
     },
 }
-
-DEBUG_TREE_SCROLL = True
-
-
-def _debug_tree(message: str):
-    if DEBUG_TREE_SCROLL:
-        print(f"[HierarchyWindow] {message}")
 
 def _prim_name(path: str) -> str:
     if not path:
@@ -653,7 +651,7 @@ class HierarchyWindow:
         try:
             self._tree.set_expanded(item, expanded, False)
         except Exception:
-            _debug_tree(f"set_expanded failed for {prim_path} -> {expanded}")
+            pass
 
     def _get_visible_row_index(self, prim_path: str):
         if self._model is None:
@@ -692,48 +690,37 @@ class HierarchyWindow:
 
     def _sync_tree_from_scene_selection(self):
         if self._syncing_scene_from_tree:
-            _debug_tree("Skipping scene->tree sync because selection came from the tree")
             return
 
         ctx = omni.usd.get_context()
         if not ctx:
-            _debug_tree("No USD context during scene->tree sync")
             return
 
         selected_paths = ctx.get_selection().get_selected_prim_paths()
-        _debug_tree(f"Scene selection changed: {selected_paths}")
         if not selected_paths:
             self._syncing_tree_from_scene = True
             try:
                 self._tree.clear_selection()
             finally:
                 self._syncing_tree_from_scene = False
-            _debug_tree("Cleared tree selection because the scene selection is empty")
             return
 
         selected_path = selected_paths[0]
 
         if self._model.get_item_by_path(selected_path) is None and self.get_query_text():
-            _debug_tree(
-                f"Selected path {selected_path} is hidden by search filter, clearing filter"
-            )
             self._query_field.model.set_value("")
             self._apply_search_filter([])
             self._tree.keep_expanded = False
 
         target_path = self._find_best_tree_path(selected_path)
         if not target_path:
-            _debug_tree(f"No tree path found for selected scene path {selected_path}")
             return
 
-        _debug_tree(f"Resolved scene selection {selected_path} to tree path {target_path}")
         target_item = self._model.get_item_by_path(target_path)
         if target_item is None:
-            _debug_tree(f"Tree item for {target_path} is missing from the model")
             return
 
         self._expand_to_tree_path(target_path)
-        _debug_tree(f"Expanded ancestors for {target_path}")
 
         self._syncing_tree_from_scene = True
         try:
@@ -742,7 +729,6 @@ class HierarchyWindow:
         finally:
             self._syncing_tree_from_scene = False
 
-        _debug_tree(f"Selected tree item for {target_path}, requesting scroll")
         self._scroll_tree_to_path(target_path)
         self._selected_result_path = target_path
 
@@ -767,7 +753,6 @@ class HierarchyWindow:
             pass
 
     def _scroll_tree_to_path(self, prim_path: str):
-        _debug_tree(f"Starting async tree scroll for {prim_path}")
         asyncio.ensure_future(self._scroll_tree_to_path_async(prim_path))
 
     async def _scroll_tree_to_path_async(self, prim_path: str):
@@ -778,7 +763,7 @@ class HierarchyWindow:
             try:
                 self._tree.dirty_widgets()
             except Exception:
-                _debug_tree(f"dirty_widgets() failed on attempt {attempt + 1} for {prim_path}")
+                pass
 
             await app.next_update_async()
 
@@ -794,48 +779,26 @@ class HierarchyWindow:
                     scroll_max = max(float(self._tree_scroll.scroll_y_max), 0.0)
                     clamped_scroll = min(desired_scroll, scroll_max)
 
-                    if desired_scroll > 0.0 and scroll_max <= 0.0:
-                        _debug_tree(
-                            f"Scroll attempt {attempt + 1}: row {row_index} needs scroll "
-                            f"but scroll_y_max is still 0, waiting for layout"
-                        )
-                    else:
+                    if desired_scroll <= 0.0 or scroll_max > 0.0:
                         self._tree_scroll.scroll_y = clamped_scroll
                         did_set_scroll = True
                         try:
                             self._tree.dirty_widgets()
                         except Exception:
-                            _debug_tree(
-                                f"Scroll attempt {attempt + 1}: dirty_widgets after scroll failed for {prim_path}"
-                            )
+                            pass
                         await app.next_update_async()
-                        _debug_tree(
-                            f"Scroll attempt {attempt + 1}: set scroll_y={self._tree_scroll.scroll_y} "
-                            f"for row {row_index} (max={scroll_max})"
-                        )
                 except Exception:
-                    _debug_tree(
-                        f"Scroll attempt {attempt + 1}: direct ScrollingFrame scroll failed for {prim_path}"
-                    )
+                    pass
 
             row_widget = self._delegate.get_widget_by_path(prim_path)
             if row_widget is None:
-                if did_set_scroll:
-                    _debug_tree(
-                        f"Scroll attempt {attempt + 1}: waiting for row widget after direct scroll for {prim_path}"
-                    )
-                else:
-                    _debug_tree(f"Scroll attempt {attempt + 1}: no row widget yet for {prim_path}")
                 continue
 
             try:
                 row_widget.scroll_here_y(0.5)
-                _debug_tree(f"Scroll attempt {attempt + 1}: scrolled {prim_path} to center")
             except Exception:
-                _debug_tree(f"Scroll attempt {attempt + 1}: scroll_here_y failed for {prim_path}")
+                pass
             return
-
-        _debug_tree(f"Gave up scrolling {prim_path}: row widget never became available")
 
     def _get_stage_and_prim(self, prim_path: str):
         ctx = omni.usd.get_context()

@@ -144,6 +144,11 @@ class CERNToolModifier(NetworkModifier):
 
             print(f"[TIMING] TOTAL handled by direct dispatch: {time.perf_counter() - t0:.3f}s")
             return
+        
+        handled_count = self._maybe_handle_count_query(network, node)
+        if handled_count:
+            print(f"[TIMING] TOTAL handled by count query: {time.perf_counter() - t0:.3f}s")
+            return
 
         t_tools = time.perf_counter()
         tool_calls = getattr(node.outputs, "tool_calls", None) or []
@@ -491,13 +496,33 @@ class CERNToolModifier(NetworkModifier):
         return False
 
     def _rewrite_tool_call_for_context(self, network, name: str, args: dict):
-        required_arg = "prim_paths" if name == "cern.scene.focus_on" else "keep_paths"
+        path_arg_by_tool = {
+            "cern.scene.select": "prim_paths",
+            "cern.scene.focus_on": "prim_paths",
+            "cern.scene.hide_except": "keep_paths",
+            "cern.scene.ghost_except": "keep_paths",
+        }
+        required_arg = path_arg_by_tool.get(name, "keep_paths")
         value = args.get(required_arg)
         has_paths = isinstance(value, list) and len(value) > 0
+
+        pending = self._get_pending_resolution()
+        pending_paths = (pending.affected_paths or []) if pending else []
+        latest_user_text = (self._get_latest_user_text(network) or "").lower()
+        pronoun_like = any(token in latest_user_text for token in ("them", "those", "these", "the objects", "the object"))
+
+        if not has_paths and pending_paths and pronoun_like and name in path_arg_by_tool:
+            injected_args = dict(args)
+            injected_args[required_arg] = pending_paths
+            if required_arg == "keep_paths":
+                injected_args.setdefault("source_query", pending.query or "the previous results")
+            print(f"[CERNToolModifier] injecting pending paths into {name} based on follow-up reference")
+            return name, injected_args
 
         if self._user_requests_parent_assembly_scope(network):
             if name in (
                 "cern.selection.get_parent_paths",
+                "cern.scene.selection.parents",
                 "cern.scene.hide_except_parent_of_selected",
                 "cern.scene.ghost_except_parent_of_selected",
             ):
@@ -510,7 +535,7 @@ class CERNToolModifier(NetworkModifier):
                 return rewritten_name, passthrough_args
 
         if self._user_refers_to_current_selection(network):
-            if name == "cern.selection.get_current":
+            if name in ("cern.selection.get_current", "cern.scene.selection.current"):
                 return name, args
 
             rewritten_name = self.SELECTED_TOOL_REWRITES.get(name)
@@ -686,6 +711,7 @@ class CERNToolModifier(NetworkModifier):
             "cern.scene.ghost_except": "ghost_except",
             "cern.scene.focus_on": "focus",
             "cern.search.text": "search",
+            "cern.scene.search_text": "search",
         }
         return mapping.get(tool_name or "")
 
@@ -709,6 +735,120 @@ class CERNToolModifier(NetworkModifier):
             return base + " " + " ".join(hints[:3]) + "."
         return base
 
+    def _task_label(self, result: dict) -> str:
+        task = result.get("task") or {}
+        task_id = result.get("task_id") or task.get("ID") or "the task"
+        task_name = (task.get("NAME") or "").strip()
+        if task_name:
+            return f"{task_name} ({task_id})"
+        return str(task_id)
+
+    def _format_object_names_from_paths(self, paths: list[str], limit: int = 5) -> str:
+        names = []
+        seen = set()
+        for path in paths or []:
+            value = str(path or "").strip()
+            if not value:
+                continue
+            name = value.rsplit("/", 1)[-1] or value
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+
+        if not names:
+            return ""
+        if len(names) <= limit:
+            return ", ".join(names)
+        preview = ", ".join(names[:limit])
+        return f"{preview}, and {len(names) - limit} more"
+
+    def _process_task_result(self, network, node, name: str, args: dict, result: dict) -> bool:
+        if name not in {
+            "cern.task.search",
+            "cern.task.get",
+            "cern.task.resolve_targets",
+            "cern.task.select",
+            "cern.task.focus",
+        }:
+            return False
+
+        self._short_circuit_fired = True
+        ok = result.get("ok", False)
+        warnings = result.get("warnings") or []
+        error = result.get("error") or "; ".join(warnings)
+
+        if name == "cern.task.search":
+            query = args.get("query") or result.get("query") or "your query"
+            tasks = result.get("tasks") or []
+            count = result.get("count", len(tasks))
+            if count == 0:
+                reply_text = f"I couldn't find any tasks matching '{query}'."
+            elif count == 1:
+                task = tasks[0]
+                reply_text = f"I found 1 task matching '{query}': {(task.get('NAME') or task.get('ID') or 'Unnamed task')} ({task.get('ID') or 'no id'})."
+            else:
+                preview = ", ".join(
+                    f"{(t.get('NAME') or t.get('ID') or 'Unnamed task')} ({t.get('ID') or 'no id'})"
+                    for t in tasks[:5]
+                )
+                reply_text = f"I found {count} tasks matching '{query}': {preview}."
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        if not ok:
+            reply_text = error or "I couldn't complete the task lookup."
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        label = self._task_label(result)
+
+        if name == "cern.task.get":
+            task = result.get("task") or {}
+            target_keys = [
+                key for key in task.keys()
+                if str(key).startswith("TARGET_") or key in {"DOCUMENT_NUMBER", "LAYOUT_NAME", "ELEMENT_LAYOUT_NAME", "PRIM_NAME", "QUERY"}
+            ]
+            if target_keys:
+                reply_text = f"I found task {label}. It already contains {len(target_keys)} target-related column(s), so it can be linked to scene objects."
+            else:
+                reply_text = f"I found task {label}, but it does not contain any target columns yet."
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        if name == "cern.task.resolve_targets":
+            count = result.get("count", len(result.get("affected_paths") or []))
+            if count > 0:
+                # Preserve the resolved task objects so follow-ups like
+                # "select them" or "focus on them" can act on the same set.
+                pending_result = dict(result)
+                pending_result.setdefault("query", label)
+                pending_result.setdefault("requested_action", "cern.scene.select")
+                self._store_pending_resolution(name, args, pending_result)
+                object_names = self._format_object_names_from_paths(result.get("affected_paths") or [])
+                if object_names:
+                    reply_text = f"Found these {count} objects related to that task: {object_names}."
+                else:
+                    reply_text = f"I resolved {count} scene object(s) for task {label}."
+            else:
+                reply_text = error or f"I couldn't resolve any scene objects for task {label}."
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        if name == "cern.task.select":
+            count = len(result.get("affected_paths") or [])
+            reply_text = f"Done - I selected {count} object(s) referenced by task {label}." if count > 0 else (error or f"I couldn't select any objects for task {label}.")
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        if name == "cern.task.focus":
+            count = len(result.get("affected_paths") or [])
+            reply_text = f"Done - I focused on {count} object(s) referenced by task {label}." if count > 0 else (error or f"I couldn't focus on any objects for task {label}.")
+            self._set_node_reply(node, reply_text, network)
+            return True
+
+        return False
+
     def _process_result(self, network, node, name: str, args: dict, result: dict):
 
         print("[CERNToolModifier] _process_result classification:", result.get("classification"), "clarification_text:", result.get("clarification_text"))
@@ -723,6 +863,9 @@ class CERNToolModifier(NetworkModifier):
         )
 
         self._short_circuit_fired = True
+
+        if self._process_task_result(network, node, name, args, result):
+            return
 
         if will_short_circuit:
             print(f"[CERNToolModifier] short-circuit select for {len(affected_paths)} path(s)")
@@ -823,30 +966,35 @@ class CERNToolModifier(NetworkModifier):
         self._set_node_reply(node, reply_text, network)
 
     def _process_search_result(self, network, node, args: dict, result: dict):
-        """
-        Handle search results — format a friendly reply.
-        The search itself already emitted a SEARCH_PERFORMED event that
-        updates the hierarchy tree.  We just need to tell the user what
-        was found.
-        """
         self._short_circuit_fired = True
 
         query = self._extract_query_from_args(args) or result.get("query") or "your query"
         count = result.get("count", len(result.get("results", [])))
-        affected_paths = result.get("affected_paths", [])
         classification = result.get("classification")
         candidate_groups = result.get("candidate_groups", [])
+        count_only = args.get("emit_event") is False
+        affected_paths = result.get("affected_paths") or []
+
+        if result.get("ok") and count > 0 and affected_paths:
+            pending_result = dict(result)
+            pending_result.setdefault("query", query)
+            pending_result.setdefault("requested_action", "cern.scene.select")
+            self._store_pending_resolution("cern.scene.search_text", args, pending_result)
 
         if not result.get("ok"):
-            reply_text = f"I couldn't search for '{query}' — the catalog may not be loaded."
+            reply_text = f"I couldn't search for '{query}'."
         elif count == 0:
             suggestion = result.get("suggestion")
             if suggestion:
                 reply_text = f"I couldn't find any matches for '{query}'. Did you mean \"{suggestion}\"?"
             else:
                 reply_text = f"I couldn't find any matches for '{query}'."
+        elif count_only:
+            if count == 1:
+                reply_text = f"There is 1 match for '{query}'."
+            else:
+                reply_text = f"There are {count} matches for '{query}'."
         elif count == 1:
-            # Single result — mention it specifically
             results = result.get("results", [])
             if results:
                 item = results[0]
@@ -855,7 +1003,6 @@ class CERNToolModifier(NetworkModifier):
             else:
                 reply_text = f"I found 1 match for '{query}'. The tree view has been updated."
         elif count <= 10:
-            # Small number — list the group labels if available
             if candidate_groups:
                 group_names = [g.get("label", "") for g in candidate_groups[:5] if g.get("label")]
                 if group_names:
@@ -869,7 +1016,6 @@ class CERNToolModifier(NetworkModifier):
             else:
                 reply_text = f"I found {count} matches for '{query}'. The tree view has been updated to show them."
         else:
-            # Many results
             reply_text = (
                 f"I found {count} matches for '{query}'. "
                 f"The tree view has been updated to show them. "
@@ -1098,6 +1244,44 @@ class CERNToolModifier(NetworkModifier):
         requested_action = pending.requested_action or ""
         candidate_groups = pending.candidate_groups or []
         clarification_text = pending.clarification_text or ""
+        text_lower = text.lower()
+
+        # Deterministic follow-up handling for references like
+        # "select them", "focus on them", or "show only them" after a
+        # task/object resolution reply.
+        if affected_paths:
+            pronoun_like = any(token in text_lower for token in ("them", "those", "these", "the objects", "the object"))
+            if pronoun_like:
+                if any(token in text_lower for token in ("show only", "isolate", "hide everything else", "hide others", "only them")):
+                    return {
+                        "tool_name": "cern.scene.hide_except",
+                        "tool_args": {
+                            "keep_paths": affected_paths,
+                            "root_path": None,
+                            "source_query": query,
+                        },
+                        "reply_text": f"Done - I isolated the objects for '{query}'.",
+                        "clear_pending": True,
+                    }
+
+                if any(token in text_lower for token in ("focus", "zoom", "frame", "center", "look at", "go to")):
+                    return {
+                        "tool_name": "cern.scene.focus_on",
+                        "tool_args": {
+                            "prim_paths": affected_paths,
+                            "source_query": query,
+                        },
+                        "reply_text": f"Done - I focused on the objects for '{query}'.",
+                        "clear_pending": True,
+                    }
+
+                if any(token in text_lower for token in ("select", "highlight", "pick", "choose", "mark")):
+                    return {
+                        "tool_name": "cern.scene.select",
+                        "tool_args": {"prim_paths": affected_paths},
+                        "reply_text": f"Done - I selected the objects for '{query}'.",
+                        "clear_pending": True,
+                    }
 
         decision = None
         if self._intent_classifier is not None:
@@ -1386,3 +1570,71 @@ class CERNToolModifier(NetworkModifier):
             f"Tool: {name}\n"
             f"Affected objects: {affected}"
         )
+    
+    COUNT_PATTERNS = (
+        r"\bhow many\b",
+        r"\bnumber of\b",
+        r"\bcount\b",
+    )
+
+    def _is_count_query(self, text: str) -> bool:
+        t = (text or "").strip().lower()
+        return any(re.search(p, t) for p in self.COUNT_PATTERNS)
+
+    def _extract_count_target(self, text: str) -> str:
+        t = (text or "").strip().lower()
+        t = re.sub(r"[?]", "", t)
+
+        prefixes = [
+            r"^\s*how many\s+",
+            r"^\s*what(?:'s| is) the number of\s+",
+            r"^\s*number of\s+",
+            r"^\s*count\s+",
+        ]
+        for p in prefixes:
+            t = re.sub(p, "", t)
+
+        t = re.sub(r"\s+(?:are there|is there|exist|exists|do we have|in the scene)\s*$", "", t)
+        t = re.sub(r"^\s*(?:the|a|an)\s+", "", t)
+        return t.strip()
+
+    def _maybe_handle_count_query(self, network: RunnableNetwork, node: RunnableNode) -> bool:
+        if not self._ops:
+            return False
+
+        user_text = self._get_latest_user_text(network).strip()
+        if not self._is_count_query(user_text):
+            return False
+
+        query = self._extract_count_target(user_text)
+        if not query:
+            return False
+
+        result = self._ops.dispatch(
+            "cern.scene.search_text",
+            {
+                "query": query,
+                "action_intent": "search",
+                "emit_event": False,
+            },
+        )
+
+        self._short_circuit_fired = True
+
+        if not result.get("ok"):
+            reply_text = f"I couldn't count matches for '{query}'."
+        else:
+            count = result.get("count", 0)
+            if count == 0:
+                suggestion = result.get("suggestion")
+                if suggestion:
+                    reply_text = f"I couldn't find any matches for '{query}'. Did you mean \"{suggestion}\"?"
+                else:
+                    reply_text = f"I couldn't find any matches for '{query}'."
+            elif count == 1:
+                reply_text = f"There is 1 match for '{query}'."
+            else:
+                reply_text = f"There are {count} matches for '{query}'."
+
+        self._set_node_reply(node, reply_text, network)
+        return True

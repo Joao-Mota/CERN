@@ -79,8 +79,8 @@
   {
     "type": "function",
     "function": {
-      "name": "cern.search.text",
-      "description": "Search the catalog by natural-language text and return ranked matching objects. Use for requests like 'find', 'search', 'locate', or 'look for' objects when the user does not provide an exact ID. Use this before applying scene actions when the target set must first be identified.",
+      "name": "cern.scene.search_text",
+      "description": "Search the catalog by natural-language text and return ranked matching objects. Use for requests like 'find', 'search', 'locate', 'look for', or count questions like 'how many warm dipole magnets are there'. For pure count questions, use this tool only and do not change selection, visibility, or camera state.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -130,7 +130,7 @@
   {
     "type": "function",
     "function": {
-      "name": "cern.selection.get_current",
+      "name": "cern.scene.selection.current",
       "description": "Return the current viewport selection as real USD prim paths. Use when the user refers to 'the selected', 'current selection', 'what I selected', or similar wording.",
       "parameters": {
         "type": "object",
@@ -141,7 +141,7 @@
   {
     "type": "function",
     "function": {
-      "name": "cern.selection.get_parent_paths",
+      "name": "cern.scene.selection.parents",
       "description": "Return the parent prim paths of the current viewport selection. Use when the user refers to the parent assembly, containing assembly, or parent of what is currently selected.",
       "parameters": {
         "type": "object",
@@ -347,6 +347,104 @@
         },
         "required": [
           "workset_id"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.task.search",
+      "description": "Search task records by task ID, task name, description, location, or target metadata. Use when the user asks to find a task but does not provide an exact task ID, or asks which tasks mention a given object or topic.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "default": 10
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.task.get",
+      "description": "Get one task by stable task ID, or by exact/near-exact task name when the user says the name instead of the ID. Use when the user asks about a specific task and wants its details or wants to verify that it exists before showing it in the scene.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.task.resolve_targets",
+      "description": "Resolve the scene targets referenced by a task into real USD prim paths. Accepts either a stable task ID or a task name when that uniquely identifies one task. Use when the user wants to know which object(s) a task refers to, but not necessarily to move the camera yet.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.task.select",
+      "description": "Resolve a task and select the referenced scene object(s). Accepts either a stable task ID or a task name when that uniquely identifies one task. Use when the user asks to show, select, or highlight the object referenced by a specific task.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "task_id"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.task.focus",
+      "description": "Resolve a task and focus the camera on the referenced scene object(s). Accepts either a stable task ID or a task name when that uniquely identifies one task. Use when the user says things like 'show me task T-123', 'go to task Installation MBXW.C4L1', or otherwise wants to navigate to the object referenced by a known task.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
         ]
       }
     }

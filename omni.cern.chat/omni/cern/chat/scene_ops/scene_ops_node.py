@@ -117,6 +117,8 @@ class CERNSceneOpsNode(RunnableNode):
         - If the user mentions an exact identifier that starts with ST or st (for example ST0381019_01), treat it as a document number unless the user clearly says otherwise.
         - For any identifier starting with ST or st, call cern.resolve.document_number before any scene operation that requires prim paths.
         - Never pass an ST*/st* identifier directly to scene tools such as cern.scene.hide_except, cern.scene.ghost_except, cern.scene.focus_on, or cern.scene.select unless it has already been resolved to real USD prim paths.
+        - For informational count questions such as 'how many X are there', 'count X', or 'what is the number of X', use cern.scene.search_text only.
+        - For pure count questions, do not select, focus, hide, ghost, or otherwise modify the scene or view state.
         """
 
         resolver_rule = """
@@ -138,6 +140,7 @@ class CERNSceneOpsNode(RunnableNode):
         - Do not describe internal tool calls, resolver steps, dispatching, argument names, or JSON fields.
         - For preview, ambiguity, or candidate-set responses, you may use two short sentences:
           one to state what was found, and one to ask for confirmation or narrowing.
+        - For pure count questions, answer with the number of matches only.
         """
 
         extra_md = _read_md_file(SYSTEM_PATH / "cern_scene_ops_identity.md")

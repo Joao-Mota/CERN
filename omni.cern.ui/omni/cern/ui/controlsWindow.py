@@ -229,7 +229,18 @@ class ControlsWindow:
             return ""
 
     def result_paths(self):
-        return [r.get("prim_path") for r in self._results if r.get("prim_path")]
+        paths = []
+        seen = set()
+        for row in self._results:
+            row_paths = row.get("affected_paths") or []
+            if not row_paths and row.get("prim_path"):
+                row_paths = [row.get("prim_path")]
+            for path in row_paths:
+                if not path or path in seen:
+                    continue
+                seen.add(path)
+                paths.append(path)
+        return paths
 
     def set_info_status(self, text: str):
         self._status_label.text = text
@@ -370,6 +381,173 @@ class ControlsWindow:
             self.refresh_results_ui()
             self.refresh_undo_redo_ui()
             self.set_info_status("Show Only applied.")
+        else:
+            self.set_info_status(f"Show Only failed: {result.get('error', 'unknown_error')}")
+
+    def on_search(self):
+        text = self.get_query_text()
+        if not text:
+            self._selected_result_path = None
+            self.set_results([])
+            self._status_label.text = "Enter a search query."
+            return
+
+        scene_result = ops_api.search_text(text)
+        print("SEARCH RESULT:", scene_result)
+        if not scene_result.get("ok"):
+            self._selected_result_path = None
+            self.set_results([])
+            self._status_label.text = f"Search failed: {scene_result.get('error', 'unknown_error')}"
+            return
+
+        scene_rows = []
+        for row in scene_result.get("results", []):
+            scene_row = dict(row)
+            prim_path = scene_row.get("prim_path")
+            scene_row.setdefault("result_kind", "scene")
+            scene_row.setdefault("affected_paths", [prim_path] if prim_path else [])
+            scene_rows.append(scene_row)
+
+        task_rows = []
+        try:
+            task_result = ops_api.task_search(text, limit=10)
+        except Exception:
+            task_result = {"ok": False, "tasks": []}
+
+        if task_result.get("ok"):
+            for task in task_result.get("tasks", []):
+                task_id = (task.get("ID") or "").strip()
+                if not task_id:
+                    continue
+
+                try:
+                    resolved = ops_api.task_resolve_targets(task_id)
+                except Exception:
+                    resolved = {"ok": False, "affected_paths": []}
+
+                affected_paths = resolved.get("affected_paths", [])
+                if not affected_paths:
+                    continue
+
+                task_rows.append({
+                    "result_kind": "task",
+                    "task_id": task_id,
+                    "task_name": (task.get("NAME") or "").strip(),
+                    "task": task,
+                    "prim_path": affected_paths[0],
+                    "affected_paths": affected_paths,
+                })
+
+        results = scene_rows + task_rows
+        total = len(results)
+        self._selected_result_path = None
+        self.set_results(results, total=total)
+
+        classification = scene_result.get("classification")
+        if classification == "broad_actionable":
+            self._status_label.text = scene_result.get(
+                "clarification_text",
+                f"Found {total} result(s).",
+            )
+        elif scene_result.get("requires_clarification"):
+            self._status_label.text = scene_result.get(
+                "clarification_text",
+                "I'm not sure. Did you mean one of these results?",
+            )
+        elif results:
+            scene_count = len(scene_rows)
+            task_count = len(task_rows)
+            if scene_count and task_count:
+                self._status_label.text = f"Found {scene_count} scene result(s) and {task_count} task result(s)."
+            elif task_count:
+                self._status_label.text = f"Found {task_count} task result(s)."
+            else:
+                self._status_label.text = f"Found {scene_count} scene result(s)."
+        else:
+            suggestion = scene_result.get("suggestion")
+            if suggestion:
+                self._status_label.text = f'Did you mean "{suggestion}"?'
+            else:
+                self._status_label.text = "No results found."
+
+    def set_results(self, results, total=None):
+        self._results = results or []
+        total = len(self._results) if total is None else total
+        has_results = len(self._results) > 0
+
+        self._results_header.visible = has_results
+        self._results_container.visible = has_results
+        self._results_label.text = str(total)
+
+        self._results_stack.clear()
+        with self._results_stack:
+            for r in self._results:
+                if r.get("result_kind") == "task":
+                    task_name = r.get("task_name") or "Unnamed task"
+                    affected = len(r.get("affected_paths") or [])
+                    suffix = f" ({affected} object{'s' if affected != 1 else ''})"
+                    row_text = f"Task: {task_name}{suffix}"
+                else:
+                    disp = r.get("definition") or r.get("type") or "(no name)"
+                    document_number = r.get("document_number") or ""
+                    row_text = f"{disp} - {document_number}" if document_number else disp
+
+                prim_path = r.get("prim_path")
+                is_selected_row = prim_path == self._selected_result_path
+
+                with ui.HStack(spacing=4, height=30):
+                    btn = ui.Button(
+                        row_text,
+                        width=ui.Fraction(1),
+                        clicked_fn=lambda rr=r: self.on_select_result_row(rr),
+                    )
+                    btn.enabled = not is_selected_row
+
+                    row_show_only = ui.Button(
+                        "Show Only",
+                        width=80,
+                        clicked_fn=lambda rr=r: self.on_show_only_row(rr),
+                    )
+                    row_show_only.enabled = True
+
+    def on_select_result_row(self, row):
+        paths = row.get("affected_paths") or []
+        if not paths and row.get("prim_path"):
+            paths = [row.get("prim_path")]
+        if not paths:
+            self.set_info_status("No prim path for this result.")
+            return
+
+        self.select_paths(paths)
+        self._selected_result_path = paths[0]
+        self.refresh_results_ui()
+        if row.get("result_kind") == "task":
+            self.set_info_status(f"Selected object(s) for task '{row.get('task_name') or row.get('task_id')}'.")
+        else:
+            self.set_info_status("Selected result.")
+
+    def on_show_only_row(self, row):
+        paths = row.get("affected_paths") or []
+        if not paths and row.get("prim_path"):
+            paths = [row.get("prim_path")]
+        if not paths:
+            self.set_info_status("No prim path for this result.")
+            return
+
+        result = ops_api.hide_except(
+            keep_paths=paths,
+            root_path=None,
+            source_query=self.get_query_text() or None,
+        )
+
+        if result.get("ok"):
+            self._selected_result_path = paths[0]
+            self.refresh_results_ui()
+            self.refresh_undo_redo_ui()
+            if row.get("result_kind") == "task":
+                self.set_info_status(f"Show Only applied to task '{row.get('task_name') or row.get('task_id')}'.")
+            else:
+                self.set_info_status("Show Only applied.")
         else:
             self.set_info_status(f"Show Only failed: {result.get('error', 'unknown_error')}")
 

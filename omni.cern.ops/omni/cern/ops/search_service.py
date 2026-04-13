@@ -196,6 +196,15 @@ def _prune_descendant_results(results: List[Dict[str, Any]]) -> List[Dict[str, A
 
     return kept
 
+def _canonicalize_token(tok: str) -> str:
+    tok = _norm_text(tok)
+
+    if tok.endswith("ies") and len(tok) > 4:
+        return tok[:-3] + "y"
+    if tok.endswith("s") and len(tok) > 3 and not tok.endswith("ss"):
+        return tok[:-1]
+
+    return tok
 
 def _norm_text(s: str) -> str:
     return " ".join((s or "").lower().replace("-", " ").replace("_", " ").split())
@@ -211,18 +220,23 @@ def _expand_query_tokens(q_tokens: List[str]) -> List[str]:
             out.append(tok)
 
     for tok in q_tokens:
+        base = _canonicalize_token(tok)
+        add(base)
         add(tok)
-
-        # simple plural/singular normalization
-        if tok.endswith("ies") and len(tok) > 4:
-            add(tok[:-3] + "y")
-        elif tok.endswith("es") and len(tok) > 4:
-            add(tok[:-2])
-        elif tok.endswith("s") and len(tok) > 3:
-            add(tok[:-1])
 
     return out
 
+def _canonical_query_tokens(q_tokens: List[str]) -> List[str]:
+    out: List[str] = []
+    seen = set()
+
+    for tok in q_tokens:
+        base = _canonicalize_token(tok)
+        if base and base not in seen:
+            seen.add(base)
+            out.append(base)
+
+    return out
 
 def _fuzzy_ratio(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, _norm_text(a), _norm_text(b)).ratio()
@@ -292,10 +306,12 @@ def _score_candidate(
         if not text:
             continue
 
+        field_tokens = {_canonicalize_token(t) for t in tokenize(text)}
+
         for qt in q_tokens:
             if not qt:
                 continue
-            if qt in text:
+            if qt in field_tokens:
                 matched_q_tokens.add(qt)
                 tok_id = token_to_id.get(qt)
                 df_val = 1
@@ -344,6 +360,23 @@ def _score_candidate(
             score += 35.0
 
     return float(score)
+
+
+def _count_matched_query_tokens(
+    item_search_text: Dict[str, str],
+    q_tokens: List[str],
+) -> int:
+    if not q_tokens:
+        return 0
+
+    item_tokens: set[str] = set()
+    for field in SEARCHABLE_TEXT_FIELDS:
+        text = item_search_text.get(field, "")
+        if not text:
+            continue
+        item_tokens.update(_canonicalize_token(t) for t in tokenize(text))
+
+    return sum(1 for qt in q_tokens if qt and qt in item_tokens)
 
 def _try_exact_identifier_match(cat: Dict[str, Any], query: str) -> Optional[Dict[str, Any]]:
     items = cat.get("items", [])
@@ -633,26 +666,31 @@ def search_text(
     postings = index["postings"]
     df = index["df"]
 
-    q_tokens = list(dict.fromkeys(tokenize(normalized_query)))
-    q_tokens = [_norm_text(t) for t in q_tokens if _norm_text(t)]
-    q_tokens = _expand_query_tokens(q_tokens)
+    raw_q_tokens = list(dict.fromkeys(tokenize(normalized_query)))
+    raw_q_tokens = [_norm_text(t) for t in raw_q_tokens if _norm_text(t)]
+
+    expanded_q_tokens = _expand_query_tokens(raw_q_tokens)
+    canonical_q_tokens = _canonical_query_tokens(raw_q_tokens)
 
     t_tokens = time.perf_counter()
-    print(f"[TIMING] search_text:tokenization took {t_tokens - t_index:.3f}s q_tokens={q_tokens}")
+    print(
+        f"[TIMING] search_text:tokenization took {t_tokens - t_index:.3f}s "
+        f"raw={raw_q_tokens} expanded={expanded_q_tokens} canonical={canonical_q_tokens}"
+    )
 
     matched_token_ids: List[int] = []
     candidate_ids: set[int] = set()
 
-    for qt in q_tokens:
+    for qt in expanded_q_tokens:
         tok_id = token_to_id.get(qt)
         if tok_id is not None:
             matched_token_ids.append(tok_id)
             candidate_ids |= postings.get(tok_id, set())
 
     corrected_tokens: List[str] = []
-    if not candidate_ids and q_tokens:
-        if len(q_tokens) <= 2 and len(token_to_id) <= 20000:    
-            corrected_tokens = _correct_query_tokens(q_tokens, token_to_id)
+    if not candidate_ids and expanded_q_tokens:
+        if len(expanded_q_tokens) <= 2 and len(token_to_id) <= 20000:
+            corrected_tokens = _correct_query_tokens(expanded_q_tokens, token_to_id)
             for qt in corrected_tokens:
                 tok_id = token_to_id.get(qt)
                 if tok_id is not None:
@@ -686,7 +724,7 @@ def search_text(
     t_candidates = time.perf_counter()
     print(f"[TIMING] search_text:candidate collection took {t_candidates - t_tokens:.3f}s candidates={len(candidate_ids)}")
 
-    scoring_tokens = q_tokens if q_tokens else corrected_tokens
+    scoring_tokens = canonical_q_tokens if canonical_q_tokens else [_canonicalize_token(t) for t in corrected_tokens]
     item_search_texts = index["item_search_texts"]
 
     scored: List[tuple[float, int, Dict[str, Any]]] = []
@@ -714,6 +752,30 @@ def search_text(
         best_score = scored[0][0]
         min_threshold = best_score * 0.2
         scored = [(s, idx, item) for s, idx, item in scored if s >= min_threshold]
+
+    # For 3+ token queries, prefer candidates that match the full query
+    # vocabulary. This prevents broad 2-of-3 partial matches such as plain
+    # "dipole magnets" from overwhelming a more specific query like
+    # "warm dipole magnets".
+    if scored and len(scoring_tokens) >= 3:
+        scored_with_match_counts: List[tuple[float, int, Dict[str, Any], int]] = []
+        best_match_count = 0
+
+        for score, item_idx, item in scored:
+            matched_count = _count_matched_query_tokens(
+                item_search_texts[item_idx],
+                scoring_tokens,
+            )
+            if matched_count > best_match_count:
+                best_match_count = matched_count
+            scored_with_match_counts.append((score, item_idx, item, matched_count))
+
+        if best_match_count >= len(scoring_tokens):
+            scored = [
+                (score, item_idx, item)
+                for score, item_idx, item, matched_count in scored_with_match_counts
+                if matched_count >= len(scoring_tokens)
+            ]
 
     t_score = time.perf_counter()
     print(f"[TIMING] search_text:scoring took {t_score - t_candidates:.3f}s scored={len(scored)}")
