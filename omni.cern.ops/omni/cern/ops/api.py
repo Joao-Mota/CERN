@@ -27,6 +27,13 @@ from .catalog_service import (
 from .resolver import resolve_document_number, resolve_targets
 from .search_service import search_text
 from . import state as ops_state
+from .spatial_service import (
+    query_objects_in_box,
+    query_objects_in_sphere,
+    query_objects_near_prim,
+    query_adjacent_objects,
+    query_siblings,
+)
 from .selection_service import (
     get_current_selection_parent_paths,
     get_current_selection_paths,
@@ -161,6 +168,12 @@ class CernOpsAPI:
             "cern.workset.list": self.workset_list,
             "cern.workset.load": self.workset_load,
             "cern.workset.delete": self.workset_delete,
+
+            # spatial queries
+            "cern.spatial.objects_near": self.spatial_objects_near,
+            "cern.spatial.adjacent": self.spatial_adjacent,
+            "cern.spatial.objects_in_box": self.spatial_objects_in_box,
+            "cern.spatial.siblings": self.spatial_siblings,
         }
 
         self._tool_specs = load_tool_specs()
@@ -637,6 +650,120 @@ class CernOpsAPI:
 
     def workset_delete(self, workset_id: str) -> Dict[str, Any]:
         return delete_workset(workset_id=workset_id)
+
+    # -----------------------------------------------------------------
+    # Spatial queries
+    # -----------------------------------------------------------------
+
+    def _extract_ref_path(self, prim_path=None, prim_paths=None) -> Optional[str]:
+        """
+        Extract a single prim path string from whatever the LLM sends.
+        Handles: plain string, list of strings, nested resolver dict,
+        or falls back to current selection.
+        """
+        ref = prim_path
+
+        # If it's a dict (nested resolver result), extract paths from it
+        if isinstance(ref, dict):
+            ref = (ref.get("affected_paths") or ref.get("paths") or [None])[0]
+
+        # If it's a list, take the first element
+        if isinstance(ref, list):
+            ref = ref[0] if ref else None
+
+        # Try prim_paths if ref is still empty
+        if not ref and prim_paths:
+            if isinstance(prim_paths, dict):
+                prim_paths = prim_paths.get("affected_paths") or prim_paths.get("paths") or []
+            if isinstance(prim_paths, list) and prim_paths:
+                ref = prim_paths[0]
+                if isinstance(ref, dict):
+                    ref = ref.get("prim_path") or ref.get("path")
+
+        # Final fallback: current selection
+        if not ref or not isinstance(ref, str):
+            paths = get_current_selection_paths()
+            ref = paths[0] if paths else None
+
+        return ref if isinstance(ref, str) else None
+
+    def spatial_objects_near(
+        self,
+        prim_path=None,
+        prim_paths=None,
+        expand_distance: float = 500.0,
+        max_results: int = 50,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Find objects near a reference object."""
+        ref = self._extract_ref_path(prim_path, prim_paths)
+        if not ref:
+            return {"ok": False, "error": "no_reference_prim", "results": [], "count": 0}
+
+        try:
+            dist = float(expand_distance) if not isinstance(expand_distance, dict) else 500.0
+        except (TypeError, ValueError):
+            dist = 500.0
+
+        return query_objects_near_prim(
+            reference_prim_path=ref,
+            expand_distance=dist,
+            max_results=int(max_results) if not isinstance(max_results, dict) else 50,
+        )
+
+    def spatial_adjacent(
+        self,
+        prim_path=None,
+        prim_paths=None,
+        tolerance: float = 10.0,
+        max_results: int = 100,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Find objects adjacent to (touching) a reference object."""
+        ref = self._extract_ref_path(prim_path, prim_paths)
+        if not ref:
+            return {"ok": False, "error": "no_reference_prim", "results": [], "count": 0}
+
+        # Sanitize tolerance — LLM may pass a dict or string
+        try:
+            tol = float(tolerance) if not isinstance(tolerance, dict) else 10.0
+        except (TypeError, ValueError):
+            tol = 10.0
+
+        return query_adjacent_objects(
+            reference_prim_path=ref,
+            tolerance=tol,
+            max_results=int(max_results) if not isinstance(max_results, dict) else 50,
+        )
+
+    def spatial_objects_in_box(
+        self,
+        box_min: list = None,
+        box_max: list = None,
+        max_results: int = 100,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Find objects inside a bounding box region."""
+        if not box_min or not box_max:
+            return {"ok": False, "error": "box_min and box_max required", "results": [], "count": 0}
+        from pxr import Gf
+        mn = Gf.Vec3d(*[float(v) for v in box_min[:3]])
+        mx = Gf.Vec3d(*[float(v) for v in box_max[:3]])
+        return query_objects_in_box(box_min=mn, box_max=mx, max_results=int(max_results))
+
+    def spatial_siblings(
+        self,
+        prim_path=None,
+        prim_paths=None,
+        max_results: int = 100,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Find sibling objects (same parent) of a reference object."""
+        ref = self._extract_ref_path(prim_path, prim_paths)
+        if not ref:
+            return {"ok": False, "error": "no_reference_prim", "results": [], "count": 0}
+
+        return query_siblings(reference_prim_path=ref, max_results=int(max_results))
 
 
 _DEFAULT_API = CernOpsAPI()

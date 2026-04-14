@@ -3,7 +3,7 @@ import weakref
 import omni.ui as ui
 
 from .agent_delegate import DefaultDelegate
-from .chat_view import ChatView
+from omni.ai.langchain.widget.core.chat_view import ChatView
 
 
 def _get_subnodes_count(node):

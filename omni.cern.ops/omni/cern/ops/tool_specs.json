@@ -448,5 +448,112 @@
         ]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.spatial.objects_near",
+      "description": "Find objects near a reference object by expanding its bounding box. Use when the user says 'objects near X', 'what's around X', 'nearby components', 'components close to X', 'neighbors of X'. If no prim_path is given, uses the current selection.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prim_path": {
+            "type": "string",
+            "description": "Prim path of the reference object. Uses current selection if omitted."
+          },
+          "expand_distance": {
+            "type": "number",
+            "default": 500.0,
+            "description": "Search radius around the object in scene units (mm). Larger = more results."
+          },
+          "max_results": {
+            "type": "integer",
+            "default": 50
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.spatial.adjacent",
+      "description": "Find objects that are adjacent to (touching or very close to) a reference object. Use for 'what touches X', 'connected to X', 'adjacent components', 'what's attached to X'. Uses bounding box proximity as a proxy for physical connectivity.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prim_path": {
+            "type": "string",
+            "description": "Prim path of the reference object. Uses current selection if omitted."
+          },
+          "tolerance": {
+            "type": "number",
+            "default": 10.0,
+            "description": "Maximum gap between bounding boxes to consider 'adjacent' (in scene units, mm)."
+          },
+          "max_results": {
+            "type": "integer",
+            "default": 100
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.spatial.objects_in_box",
+      "description": "Find all objects within a defined bounding box region. Use when the user defines a spatial zone explicitly with coordinates.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "box_min": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "[x, y, z] minimum corner of the query box"
+          },
+          "box_max": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "[x, y, z] maximum corner of the query box"
+          },
+          "max_results": {
+            "type": "integer",
+            "default": 100
+          }
+        },
+        "required": [
+          "box_min",
+          "box_max"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "cern.spatial.siblings",
+      "description": "Find sibling objects (same parent assembly) of a reference object. Use for 'other parts of this assembly', 'siblings', 'what else is in this group', 'other components in the same assembly'.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prim_path": {
+            "type": "string",
+            "description": "Prim path of the reference object. Uses current selection if omitted."
+          },
+          "max_results": {
+            "type": "integer",
+            "default": 100
+          }
+        },
+        "required": []
+      }
+    }
   }
 ]

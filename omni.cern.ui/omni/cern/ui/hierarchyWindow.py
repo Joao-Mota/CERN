@@ -492,11 +492,13 @@ class HierarchyDelegate(ui.AbstractItemDelegate):
 
 class HierarchyWindow:
     def __init__(self, title="CAD Tree"):
+        self._active_query = ""
         self._search_results = []
         self._selected_result_path = None
         self._syncing_tree_from_scene = False
         self._syncing_scene_from_tree = False
         self._expanded_paths = set()
+        self._status_label = None
 
         self._window = ui.Window(title, width=460, height=760)
 
@@ -504,26 +506,6 @@ class HierarchyWindow:
             self._window.frame.set_style({"Window": {"padding": 2}})
 
             with ui.VStack(spacing=2):
-                with ui.HStack(spacing=4, height=26):
-                    self._query_field = ui.StringField()
-                    self._query_field.model.set_value("")
-                    self._query_field.model.add_end_edit_fn(lambda *_: self.on_search())
-                    ui.Button("Search", width=60, clicked_fn=self.on_search)
-
-                with ui.HStack(spacing=4, height=16):
-                    self._status_label = ui.Label(
-                        "Browse hierarchy or search.",
-                        width=ui.Fraction(1),
-                        style={"font_size": 12},
-                    )
-                    self._counts_label = ui.Label(
-                        "",
-                        width=100,
-                        style={"color": 0xFF888888, "font_size": 11},
-                    )
-
-                ui.Separator(height=1)
-
                 self._model = HierarchyModel()
                 self._delegate = HierarchyDelegate()
                 self._delegate.set_window(self)
@@ -554,8 +536,6 @@ class HierarchyWindow:
             name="omni.cern.ui.hierarchy.stage_listener",
         )
 
-        self._refresh_counts()
-
     def destroy(self):
         try:
             ops_state.unsubscribe(self._on_ops_event)
@@ -579,28 +559,19 @@ class HierarchyWindow:
 
         self._tree = None
         self._model = None
-        self._query_field = None
         self._status_label = None
-        self._counts_label = None
         self._tree_scroll = None
         self._window = None
 
     def get_query_text(self) -> str:
-        try:
-            return self._query_field.model.get_value_as_string().strip()
-        except Exception:
-            return ""
+        return self._active_query.strip()
 
     def result_paths(self):
         return [r.get("prim_path") for r in self._search_results if r.get("prim_path")]
 
-    def _refresh_counts(self):
-        catalog = ops_api.load_catalog_for_stage() or {}
-        items = catalog.get("items", []) or []
-        if self._search_results:
-            self._counts_label.text = f"{len(self._search_results)} results"
-        else:
-            self._counts_label.text = f"{len(items)} items"
+    def _set_status(self, text: str):
+        if self._status_label is not None:
+            self._status_label.text = text
 
     def _set_usd_selection(self, paths, from_tree: bool = False):
         ctx = omni.usd.get_context()
@@ -708,7 +679,7 @@ class HierarchyWindow:
         selected_path = selected_paths[0]
 
         if self._model.get_item_by_path(selected_path) is None and self.get_query_text():
-            self._query_field.model.set_value("")
+            self._active_query = ""
             self._apply_search_filter([])
             self._tree.keep_expanded = False
 
@@ -738,7 +709,6 @@ class HierarchyWindow:
         if getattr(self, "_delegate", None):
             self._delegate.clear_cached_widgets()
         self._model.set_visible_paths(self.result_paths() or None)
-        self._refresh_counts()
         self._refresh_visibility_buttons()
 
     def _select_tree_item_for_path(self, path: str):
@@ -832,12 +802,12 @@ class HierarchyWindow:
         target_value = "invisible" if currently_visible else "inherited"
         applied = _apply_visibility_map(stage, {prim_path: target_value})
         if not applied:
-            self._status_label.text = "Could not update visibility."
+            self._set_status("Could not update visibility.")
             return
 
         new_visible = self.is_path_effectively_visible(prim_path)
         self._delegate.refresh_visibility_button(prim_path, new_visible)
-        self._status_label.text = (
+        self._set_status(
             f"{'Shown' if new_visible else 'Hidden'} {_prim_name(prim_path)}."
         )
 
@@ -850,14 +820,14 @@ class HierarchyWindow:
         if not text:
             self._apply_search_filter([])
             self._tree.keep_expanded = False
-            self._status_label.text = "Showing full hierarchy."
+            self._set_status("Showing full hierarchy.")
             return
 
         result = ops_api.search_text(text)
         if not result.get("ok"):
             self._apply_search_filter([])
             self._tree.keep_expanded = False
-            self._status_label.text = f"Search failed: {result.get('error', 'unknown_error')}"
+            self._set_status(f"Search failed: {result.get('error', 'unknown_error')}")
             return
 
         results = result.get("results", [])
@@ -877,23 +847,22 @@ class HierarchyWindow:
 
         if results:
             if classification == "broad_actionable":
-                self._status_label.text = f"Found {total} result(s)."
+                self._set_status(f"Found {total} result(s).")
             elif result.get("requires_clarification"):
-                self._status_label.text = f"Found {total} possible match(es)."
+                self._set_status(f"Found {total} possible match(es).")
             else:
-                self._status_label.text = f"Found {total} result(s)."
+                self._set_status(f"Found {total} result(s).")
         else:
             suggestion = result.get("suggestion")
             if suggestion:
-                self._status_label.text = f'Did you mean "{suggestion}"?'
+                self._set_status(f'Did you mean "{suggestion}"?')
             else:
-                self._status_label.text = "No results found."
+                self._set_status("No results found.")
 
     def _on_refresh(self):
         if getattr(self, "_delegate", None):
             self._delegate.clear_cached_widgets()
         self._model.refresh()
-        self._refresh_counts()
         self._refresh_visibility_buttons()
         if self.get_query_text():
             self.on_search()
@@ -905,20 +874,15 @@ class HierarchyWindow:
             results = (payload or {}).get("results", [])
             query = (payload or {}).get("query", "")
             count = (payload or {}).get("count", len(results))
+            self._active_query = query
 
             self._apply_search_filter(results)
             self._tree.keep_expanded = bool(results)
 
-            # Update the search field to show what was searched
-            try:
-                self._query_field.model.set_value(query)
-            except Exception:
-                pass
-
             if results:
-                self._status_label.text = f"Found {count} result(s) for '{query}'."
+                self._set_status(f"Found {count} result(s) for '{query}'.")
             else:
-                self._status_label.text = f"No results found for '{query}'."
+                self._set_status(f"No results found for '{query}'.")
             return
 
         if event_name in (
@@ -934,7 +898,6 @@ class HierarchyWindow:
                 self.on_search()
             else:
                 self._tree.keep_expanded = False
-                self._refresh_counts()
 
     def _on_stage_event(self, event):
         try:
@@ -958,7 +921,6 @@ class HierarchyWindow:
                 self.on_search()
             else:
                 self._tree.keep_expanded = False
-                self._refresh_counts()
 
     def _on_tree_selection_changed(self, items):
         if self._syncing_tree_from_scene:
@@ -980,6 +942,6 @@ class HierarchyWindow:
 
         try:
             ops_api.scene_focus_on([prim_path])
-            self._status_label.text = f"Focused on {_prim_name(prim_path)}."
+            self._set_status(f"Focused on {_prim_name(prim_path)}.")
         except Exception as e:
-            self._status_label.text = f"Could not focus on {_prim_name(prim_path)}: {e}"
+            self._set_status(f"Could not focus on {_prim_name(prim_path)}: {e}")

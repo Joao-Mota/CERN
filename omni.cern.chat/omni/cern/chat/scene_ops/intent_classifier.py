@@ -35,6 +35,8 @@ class OperationType(str, Enum):
     WORKSET_SAVE = "workset_save"
     WORKSET_LOAD = "workset_load"
     SEARCH = "search"
+    NEARBY = "nearby"
+    ADJACENT = "adjacent"
     HELP = "help"
     UNKNOWN = "unknown"
 
@@ -179,6 +181,8 @@ class IntentClassifier:
             - workset_save: save current state / selection / view
             - workset_load: restore a saved state / selection / view
             - search: locate, find, or count components by description / identifier
+            - nearby: find objects near, around, or close to a reference object
+            - adjacent: find objects touching, connected to, or attached to a reference object
             - help: user asks what the system can do
             - unknown: request is unclear or does not map reliably
 

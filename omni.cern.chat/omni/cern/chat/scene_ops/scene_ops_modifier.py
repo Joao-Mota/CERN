@@ -407,6 +407,36 @@ class CERNToolModifier(NetworkModifier):
                 self._process_search_result(network, node, {"query": query}, result)
                 return True
 
+        if intent.operation == OperationType.NEARBY:
+            if self._ops and self._ops.can_handle("cern.spatial.objects_near"):
+                # Try to resolve the target to a prim path first
+                resolved = self._ops.dispatch("cern.resolve.targets", {"query": query}) if query else {}
+                paths = resolved.get("affected_paths", [])
+                ref_path = paths[0] if paths else None
+                if not ref_path:
+                    # Fall back to current selection
+                    sel_result = self._ops.dispatch("cern.scene.selection.current", {})
+                    sel = sel_result.get("paths", []) if sel_result.get("ok") else []
+                    ref_path = sel[0] if sel else None
+                if ref_path:
+                    result = self._ops.dispatch("cern.spatial.objects_near", {"prim_path": ref_path})
+                    self._process_spatial_result(network, node, "cern.spatial.objects_near", {"prim_path": ref_path}, result)
+                    return True
+
+        if intent.operation == OperationType.ADJACENT:
+            if self._ops and self._ops.can_handle("cern.spatial.adjacent"):
+                resolved = self._ops.dispatch("cern.resolve.targets", {"query": query}) if query else {}
+                paths = resolved.get("affected_paths", [])
+                ref_path = paths[0] if paths else None
+                if not ref_path:
+                    sel_result = self._ops.dispatch("cern.scene.selection.current", {})
+                    sel = sel_result.get("paths", []) if sel_result.get("ok") else []
+                    ref_path = sel[0] if sel else None
+                if ref_path:
+                    result = self._ops.dispatch("cern.spatial.adjacent", {"prim_path": ref_path})
+                    self._process_spatial_result(network, node, "cern.spatial.adjacent", {"prim_path": ref_path}, result)
+                    return True
+
         return False
     
     def _maybe_handle_semantic_intent(self, network, node) -> bool:
@@ -1025,6 +1055,84 @@ class CERNToolModifier(NetworkModifier):
         self._set_node_reply(node, reply_text, network)
         print(f"[CERNToolModifier] search reply: {reply_text}")
 
+    def _process_spatial_result(self, network, node, name: str, args: dict, result: dict):
+        """
+        Handle spatial query results — format a friendly reply and optionally
+        select/highlight the found objects.
+        """
+        self._short_circuit_fired = True
+
+        if not result.get("ok"):
+            error = result.get("error", "unknown error")
+            reply_text = f"I couldn't run the spatial query: {error}."
+            self._set_node_reply(node, reply_text, network)
+            return
+
+        count = result.get("count", 0)
+        results = result.get("results", [])
+        affected_paths = result.get("affected_paths", [])
+        reference = result.get("reference", "")
+
+        ref_name = reference.rsplit("/", 1)[-1] if reference else "the selected object"
+
+        if name == "cern.spatial.objects_near":
+            distance = args.get("expand_distance", 500)
+            if count == 0:
+                reply_text = f"I didn't find any objects within {distance:.0f}mm of {ref_name}."
+            elif count == 1:
+                obj_name = results[0].get("name", "one object")
+                reply_text = f"I found 1 object near {ref_name}: {obj_name}."
+            else:
+                # List a few names
+                names = [r.get("name", "?") for r in results[:5]]
+                names_text = ", ".join(names)
+                if count > 5:
+                    names_text += f", and {count - 5} more"
+                reply_text = f"I found {count} objects within {distance:.0f}mm of {ref_name}: {names_text}."
+
+        elif name == "cern.spatial.adjacent":
+            tolerance = args.get("tolerance", 50)
+            if count == 0:
+                reply_text = f"I didn't find any objects adjacent to {ref_name} (within {tolerance:.0f}mm)."
+            else:
+                names = [r.get("name", "?") for r in results[:5]]
+                names_text = ", ".join(names)
+                if count > 5:
+                    names_text += f", and {count - 5} more"
+                reply_text = f"I found {count} objects adjacent to {ref_name}: {names_text}."
+
+        elif name == "cern.spatial.siblings":
+            parent = result.get("parent", "")
+            parent_name = parent.rsplit("/", 1)[-1] if parent else "the parent"
+            if count == 0:
+                reply_text = f"{ref_name} has no sibling objects under {parent_name}."
+            else:
+                names = [r.get("name", "?") for r in results[:5]]
+                names_text = ", ".join(names)
+                if count > 5:
+                    names_text += f", and {count - 5} more"
+                reply_text = f"{ref_name} has {count} siblings under {parent_name}: {names_text}."
+
+        elif name == "cern.spatial.objects_in_box":
+            if count == 0:
+                reply_text = "I didn't find any objects in the specified region."
+            else:
+                reply_text = f"I found {count} objects in the specified region."
+
+        else:
+            reply_text = f"Spatial query returned {count} results."
+
+        # Select the found objects so they're highlighted in the viewport
+        if affected_paths:
+            try:
+                if self._ops and self._ops.can_handle("cern.scene.select"):
+                    self._ops.dispatch("cern.scene.select", {"prim_paths": affected_paths[:50]})
+            except Exception as e:
+                print(f"[CERNToolModifier] failed to select spatial results: {e}")
+
+        self._set_node_reply(node, reply_text, network)
+        print(f"[CERNToolModifier] spatial reply: {reply_text}")
+
     def _process_structured_tool_call(self, network: RunnableNetwork, node: RunnableNode, tool_call: dict):
         t0 = time.perf_counter()
         print(f"[TIMING] _process_structured_tool_call:start tool_call={tool_call}")
@@ -1084,6 +1192,12 @@ class CERNToolModifier(NetworkModifier):
         # try to execute a scene action
         if name in ("cern.search.text", "cern.scene.search_text"):
             self._process_search_result(network, node, args, result)
+            print(f"[TIMING] _process_structured_tool_call total {time.perf_counter() - t0:.3f}s")
+            return
+
+        # Special handling for spatial queries
+        if name.startswith("cern.spatial."):
+            self._process_spatial_result(network, node, name, args, result)
             print(f"[TIMING] _process_structured_tool_call total {time.perf_counter() - t0:.3f}s")
             return
 

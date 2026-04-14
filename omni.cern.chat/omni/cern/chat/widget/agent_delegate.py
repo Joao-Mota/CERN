@@ -12,9 +12,9 @@ import omni.kit.clipboard as clipboard
 import omni.ui as ui
 from lc_agent import RunnableNetwork, RunnableNode, get_node_factory
 
-from .style import chat_window_style
-from .utils.formated_text import FormatedText
-from .utils.indeterminate_progress_indicator import IndeterminateProgressIndicator
+from omni.ai.langchain.widget.core.style import chat_window_style
+from omni.ai.langchain.widget.core.utils.formated_text import FormatedText
+from omni.ai.langchain.widget.core.utils.indeterminate_progress_indicator import IndeterminateProgressIndicator
 
 try:
     from omni.ai_agent.telemetry import response_feedback_data_send_event

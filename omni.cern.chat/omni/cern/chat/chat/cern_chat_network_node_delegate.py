@@ -11,7 +11,6 @@ class CERNChatNetworkNodeDelegate(NetworkNodeDelegate):
 
     def __init__(self):
         super().__init__()
-        raise RuntimeError("USING MY CERNChatNetworkNodeDelegate")
 
     def _get_display_node(self, network, node):
         try:

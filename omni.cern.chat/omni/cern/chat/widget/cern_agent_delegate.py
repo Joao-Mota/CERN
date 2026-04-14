@@ -116,40 +116,9 @@ class CERNAgentDelegate(DefaultDelegate):
         return data
 
     def _build_agent_footer(self, network, agent):
-        def refresh_agent(network, node):
-            children = network.get_all_children(node)
-            for child in children:
-                network.remove_node(child)
-
-            parents = network.get_parents(node)
-            if parents:
-                parent = parents[0]
-                parent.invoked = False
-            network.remove_node(node)
-            self._process_network(network)
-
         with ui.VStack():
             ui.Spacer(height=10)
             if agent.name != "UserAgent":
-                with ui.HStack(height=40):
-                    ui.Spacer(width=95)
-                    ui.Label(agent.name or type(agent).__name__, name="bot_name", width=0)
-                    ui.Spacer(width=20)
-                    ui.Button(name="Thumb-up", width=30, enabled=0)
-                    ui.Button(name="Thumb-down", width=30, enabled=0)
-
-                    # Copy-text intentionally removed here
-
-                    ui.Spacer()
-                    ui.Button(name="delete", width=30, clicked_fn=lambda n=network, a=agent: self.delete_agent(n, a))
-                    ui.Button(
-                        name="refresh",
-                        width=30,
-                        clicked_fn=lambda n=network, a=agent: refresh_agent(n, a),
-                        visible=network.name == "Main",
-                    )
-                ui.Spacer(height=10)
-
                 agent_error = agent.metadata.get("error", None)
                 if agent_error:
 
@@ -188,7 +157,9 @@ class CERNAgentDelegate(DefaultDelegate):
                 elif num_tokens:
                     num_tokens_text = f"{num_tokens}"
 
-                tokens_label = ui.Label(num_tokens_text, width=0)
+                with ui.HStack(height=22):
+                    ui.Spacer(width=95)
+                    tokens_label = ui.Label(num_tokens_text, width=0)
 
                 if self._data:
                     self._data.tokens = tokens_label
