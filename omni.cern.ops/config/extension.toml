@@ -9,6 +9,10 @@ readme = "README.md"
 [dependencies]
 "omni.usd" = {}
 
+[package.writeTarget]
+kit = true
+python = true
+
 [[python.module]]
 name = "omni.cern.ops"
 

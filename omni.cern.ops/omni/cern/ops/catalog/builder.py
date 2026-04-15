@@ -9,7 +9,7 @@ from .extract import (
     iter_prims,
 )
 
-CATALOG_VERSION = 10
+CATALOG_VERSION = 11
 
 _NOISE_TOKENS = {
     "unknown",
@@ -37,6 +37,11 @@ def build_catalog_from_stage(
     by_layout_doc_number: Dict[str, List[int]] = {}
     by_layout_name_exact: Dict[str, List[int]] = {}
     by_element_layout_name_exact: Dict[str, List[int]] = {}
+    by_region_fullname_exact: Dict[str, List[int]] = {}
+    by_region_cell_exact: Dict[str, List[int]] = {}
+    by_region_floor_exact: Dict[str, List[int]] = {}
+    by_region_side_exact: Dict[str, List[int]] = {}
+    by_region_ip_exact: Dict[str, List[int]] = {}
 
     token_to_id: Dict[str, int] = {}
     postings_sets: Dict[int, set[int]] = {}
@@ -115,6 +120,26 @@ def build_catalog_from_stage(
         if element_layout_name_exact:
             by_element_layout_name_exact.setdefault(element_layout_name_exact, []).append(idx)
 
+        region_fullname_exact = _norm_text_token(entry.get("region_fullname") or "")
+        if region_fullname_exact:
+            by_region_fullname_exact.setdefault(region_fullname_exact, []).append(idx)
+
+        region_cell_exact = _norm_text_token(entry.get("region_cell") or "")
+        if region_cell_exact:
+            by_region_cell_exact.setdefault(region_cell_exact, []).append(idx)
+
+        region_floor_exact = _norm_text_token(entry.get("region_floor") or "")
+        if region_floor_exact:
+            by_region_floor_exact.setdefault(region_floor_exact, []).append(idx)
+
+        region_side_exact = _norm_text_token(entry.get("region_side") or "")
+        if region_side_exact:
+            by_region_side_exact.setdefault(region_side_exact, []).append(idx)
+
+        region_ip_exact = _norm_text_token(entry.get("region_ip") or "")
+        if region_ip_exact:
+            by_region_ip_exact.setdefault(region_ip_exact, []).append(idx)
+
         norm_tokens = _build_search_tokens(entry)
 
         token_ids: List[int] = []
@@ -148,6 +173,11 @@ def build_catalog_from_stage(
             "unique_item_numbers": len(by_document_number),
             "unique_plm_ids": len(by_plm_id),
             "unique_layout_doc_numbers": len(by_layout_doc_number),
+            "unique_region_fullnames": len(by_region_fullname_exact),
+            "unique_region_cells": len(by_region_cell_exact),
+            "unique_region_floors": len(by_region_floor_exact),
+            "unique_region_sides": len(by_region_side_exact),
+            "unique_region_ips": len(by_region_ip_exact),
             "unique_tokens": len(token_to_id),
         },
     }
@@ -161,6 +191,11 @@ def build_catalog_from_stage(
             "by_layout_doc_number": by_layout_doc_number,
             "by_layout_name_exact": by_layout_name_exact,
             "by_element_layout_name_exact": by_element_layout_name_exact,
+            "by_region_fullname_exact": by_region_fullname_exact,
+            "by_region_cell_exact": by_region_cell_exact,
+            "by_region_floor_exact": by_region_floor_exact,
+            "by_region_side_exact": by_region_side_exact,
+            "by_region_ip_exact": by_region_ip_exact,
         },
         "search_index": {
             "token_to_id": token_to_id,

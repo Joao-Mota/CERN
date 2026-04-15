@@ -22,6 +22,11 @@ SEARCHABLE_TEXT_FIELDS = [
     "element_layout_name",
     "element_layout_type_name",
     "element_machine",
+    "region_fullname",
+    "region_cell",
+    "region_floor",
+    "region_side",
+    "region_ip",
 ]
 
 FIELD_WEIGHTS = {
@@ -39,6 +44,11 @@ FIELD_WEIGHTS = {
     "layout_description": 2.0,
     "layout_detail_description": 2.0,
     "element_description": 2.0,
+    "region_fullname": 5.0,
+    "region_ip": 4.5,
+    "region_cell": 4.0,
+    "region_floor": 3.0,
+    "region_side": 2.5,
 }
 
 _SEARCH_INDEX_CACHE = {}
@@ -358,6 +368,16 @@ def _score_candidate(
             score += 35.0
         if qnorm == _norm_text(str(item.get("element_layout_name") or "")):
             score += 35.0
+        if qnorm == _norm_text(str(item.get("region_fullname") or "")):
+            score += 35.0
+        if qnorm == _norm_text(str(item.get("region_ip") or "")):
+            score += 35.0
+        if qnorm == _norm_text(str(item.get("region_cell") or "")):
+            score += 30.0
+        if qnorm == _norm_text(str(item.get("region_floor") or "")):
+            score += 25.0
+        if qnorm == _norm_text(str(item.get("region_side") or "")):
+            score += 20.0
 
     return float(score)
 
@@ -388,6 +408,11 @@ def _try_exact_identifier_match(cat: Dict[str, Any], query: str) -> Optional[Dic
         idx.get("by_layout_doc_number", {}),
         idx.get("by_layout_name_exact", {}),
         idx.get("by_element_layout_name_exact", {}),
+        idx.get("by_region_fullname_exact", {}),
+        idx.get("by_region_cell_exact", {}),
+        idx.get("by_region_floor_exact", {}),
+        idx.get("by_region_side_exact", {}),
+        idx.get("by_region_ip_exact", {}),
     ]
 
     raw_query = (query or "").strip()
@@ -447,7 +472,7 @@ def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]
     q = (query or "").strip()
     hints = [
         f'Specify a type for "{q}"',
-        f'Specify a sector or area for "{q}"',
+        f'Specify a region, sector, or area for "{q}"',
         f'Specify a parent assembly for "{q}"',
     ]
 
@@ -463,6 +488,37 @@ def _make_narrowing_hints(query: str, candidate_groups: list[dict]) -> list[str]
             seen.add(h)
             out.append(h)
     return out[:5]
+
+
+def _region_values(item: Dict[str, Any]) -> List[str]:
+    return [
+        _norm_text(str(item.get("region_fullname") or "")),
+        _norm_text(str(item.get("region_ip") or "")),
+        _norm_text(str(item.get("region_cell") or "")),
+        _norm_text(str(item.get("region_floor") or "")),
+        _norm_text(str(item.get("region_side") or "")),
+    ]
+
+
+def _query_matches_region(item: Dict[str, Any], normalized_query: str) -> bool:
+    if not normalized_query:
+        return False
+    return normalized_query in {value for value in _region_values(item) if value}
+
+
+def _preferred_region_label(item: Dict[str, Any]) -> str:
+    region_fullname = str(item.get("region_fullname") or "").strip()
+    if region_fullname:
+        return region_fullname
+
+    parts = [
+        str(item.get("region_ip") or "").strip(),
+        str(item.get("region_cell") or "").strip(),
+        str(item.get("region_floor") or "").strip(),
+        str(item.get("region_side") or "").strip(),
+    ]
+    label = " ".join(part for part in parts if part)
+    return label or "Region"
 
 
 def _classify_search_result(
@@ -815,6 +871,9 @@ def search_text(
                 or item.get("plm_id")
                 or "Unnamed"
             )
+
+        if _query_matches_region(item, normalized_query):
+            label = _preferred_region_label(item)
 
         score_value = result.get("score")
         if not isinstance(score_value, (int, float)):

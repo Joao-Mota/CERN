@@ -169,6 +169,7 @@ class IntentClassifier:
             - cryogenic systems, TBW/TBV, exchangers
             - detector subsystems, cables, sensors, structures
             - identifiers such as document numbers or engineering references
+            - regions such as IPs, cells, floors, sides, or full region names
 
             Available operations:
             - select: identify / highlight / pick objects
@@ -201,6 +202,8 @@ class IntentClassifier:
             - If the request is vague, set needs_clarification=true.
             - If confidence is below 0.8, include alternatives when useful.
             - Recognize indirect references like "these", "those", "selected objects", "their parent assembly".
+            - Treat phrases like "in region X", "in IP5", "in cell 14", "on floor 2", or "on side A"
+              as region-scoped requests, and preserve the region text in target_description.
             - If the user mentions an identifier/reference, preserve it exactly in target_description.
             - If the user clearly asks for guidance, classify as help.
             - Respond ONLY with valid JSON.

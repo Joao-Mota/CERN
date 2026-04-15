@@ -17,5 +17,9 @@ readme = "README.md"
 "omni.kit.widget.timeline" = {}
 "omni.anim.window.timeline" = {}
 
+[package.writeTarget]
+kit = true
+python = true
+
 [[python.module]]
 name = "omni.cern.ui"
